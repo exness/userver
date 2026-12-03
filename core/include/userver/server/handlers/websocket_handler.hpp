@@ -69,6 +69,9 @@ protected:
 
 private:
     websocket::Config config_;
+    bool permessage_deflate_;
+    bool server_context_takeover_;
+    int permessage_deflate_level_;
     mutable websocket::Statistics stats_;
 };
 

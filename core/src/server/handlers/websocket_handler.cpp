@@ -1,5 +1,7 @@
 #include <userver/server/handlers/websocket_handler.hpp>
 
+#include <optional>
+
 #include <cryptopp/sha.h>
 
 #include <userver/components/statistics_storage.hpp>
@@ -12,6 +14,8 @@
 #include <userver/websocket/impl/protocol.hpp>
 #include <userver/yaml_config/merge_schemas.hpp>
 #include <userver/yaml_config/yaml_config.hpp>
+
+#include <websocket/impl/permessage_deflate.hpp>
 
 #ifndef ARCADIA_ROOT
 #include "generated/src/server/handlers/websocket_handler.yaml.hpp"  // Y_IGNORE
@@ -26,8 +30,11 @@ WebsocketHandlerBase::WebsocketHandlerBase(
     const components::ComponentContext& context
 )
     : server::handlers::HttpHandlerBase(config, context),
-      config_(config.As<websocket::Config>())
-{
+      config_(config.As<websocket::Config>()),
+      permessage_deflate_(config["permessage-deflate"].As<bool>(false)),
+      server_context_takeover_(config["permessage-deflate-server-context-takeover"].As<bool>(false)),
+      permessage_deflate_level_(config["permessage-deflate-level"].As<int>(websocket::impl::kDefaultDeflateLevel)) {
+    websocket::impl::CheckDeflateConfig(permessage_deflate_, server_context_takeover_, permessage_deflate_level_);
     utils::statistics::RegisterWriterScope(context, "ws." + config.Name(), [this](utils::statistics::Writer& writer) {
         WriteMetrics(writer);
     });
@@ -76,10 +83,24 @@ void WebsocketHandlerBase::HandleWebsocketRequest(
         websocket::impl::WebsocketSecAnswer(sec_websocket_key)
     );
 
+    const auto extensions = USERVER_NAMESPACE::http::headers::kWebsocketExtensions;
+    std::optional<websocket::impl::DeflateOffer> offer;
+    if (permessage_deflate_ && !response.HasHeader(extensions)) {
+        offer = websocket::impl::NegotiateDeflate(request.GetHeader(extensions), server_context_takeover_);
+        if (offer) {
+            offer->compression_level = permessage_deflate_level_;
+            response.SetHeader(extensions, offer->Response());
+        }
+    }
+
     request.SetUpgradeWebsocket([context = std::make_shared<server::request::RequestContext>(std::move(context)),
-                                 this](std::unique_ptr<engine::io::RwBase> socket, engine::io::Sockaddr&& peer_name) {
+                                 this,
+                                 offer](std::unique_ptr<engine::io::RwBase> socket, engine::io::Sockaddr&& peer_name) {
         tracing::Span span("ws/" + HandlerName());
-        auto ws = websocket::MakeServerWebSocketConnection(std::move(socket), std::move(peer_name), config_);
+        auto ws =
+            offer
+                ? websocket::impl::MakeDeflateServerConnection(std::move(socket), std::move(peer_name), config_, *offer)
+                : websocket::MakeServerWebSocketConnection(std::move(socket), std::move(peer_name), config_);
         try {
             Handle(*ws, *context);
         } catch (const std::exception& e) {
@@ -91,8 +112,10 @@ void WebsocketHandlerBase::HandleWebsocketRequest(
     });
 }
 
-std::string
-WebsocketHandlerBase::HandleNonWebsocketRequest(server::http::HttpRequest&, server::request::RequestContext&) const {
+std::string WebsocketHandlerBase::HandleNonWebsocketRequest(
+    server::http::HttpRequest&,
+    server::request::RequestContext&
+) const {
     LOG_WARNING() << "Not a GET 'Upgrade: websocket' and 'Connection: Upgrade' request";
     throw server::handlers::ClientError();
 }
@@ -115,6 +138,9 @@ void WebsocketHandlerBase::WriteMetrics(utils::statistics::Writer& writer) const
 
     writer["bytes"]["sent"] = stats_.bytes_sent;
     writer["bytes"]["recv"] = stats_.bytes_recv;
+
+    writer["wire-bytes"]["sent"] = stats_.wire_bytes_sent;
+    writer["wire-bytes"]["recv"] = stats_.wire_bytes_recv;
 }
 
 yaml_config::Schema WebsocketHandlerBase::GetStaticConfigSchema() {

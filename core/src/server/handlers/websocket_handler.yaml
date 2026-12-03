@@ -10,3 +10,17 @@ properties:
         type: integer
         description: max output fragment size
         default: 65536
+    permessage-deflate:
+        type: boolean
+        description: Negotiate RFC 7692 WebSocket message compression. On its own each message is compressed independently, which saves little on small messages, see permessage-deflate-server-context-takeover.
+        default: false
+    permessage-deflate-server-context-takeover:
+        type: boolean
+        description: Reuse the server compression dictionary across messages on one connection when the client permits it. Most of the saving on streams of small similar messages comes from this option, at the cost of about 300 KiB of compression state per connection. Requires permessage-deflate.
+        default: false
+    permessage-deflate-level:
+        type: integer
+        description: zlib compression level of outgoing messages, from 1 (fastest) to 9 (smallest output). Used only with permessage-deflate.
+        default: 6
+        minimum: 1
+        maximum: 9
