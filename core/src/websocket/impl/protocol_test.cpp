@@ -1,10 +1,13 @@
 #include <userver/websocket/impl/protocol.hpp>
 
+#include "permessage_deflate.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <boost/endian/conversion.hpp>
@@ -15,7 +18,9 @@ USERVER_NAMESPACE_BEGIN
 
 namespace {
 
+using websocket::impl::DeflateOffer;
 using websocket::impl::FrameParserState;
+using websocket::impl::PerMessageDeflate;
 using websocket::impl::ReadWSFrame;
 using websocket::impl::WSHeader;
 using websocket::impl::WSOpcodes;
@@ -33,15 +38,20 @@ constexpr std::size_t kOversizedControlPayload = 200;
 constexpr std::size_t kInterleavedFragmentSize = 100;
 constexpr unsigned kMaxPayloadSize = 65536;
 constexpr std::size_t kMaskingKeySize = sizeof(Mask32);
+constexpr unsigned char kFin = 0x80;
+constexpr unsigned char kRsv1 = 0x40;
+constexpr unsigned char kMasked = 0x80;
+// RFC 7692 "Hello": a DEFLATE block and the header of the empty block whose 00 00 ff ff tail is stripped.
+constexpr std::string_view kDeflatedHello{"\xf2\x48\xcd\xc9\xc9\x07\x00", 7};
+// Inflates to nothing; a peer emits one on every flush of its compressor.
+constexpr std::string_view kEmptyDeflateBlock{"\x00\x00\x00\xff\xff", 5};
 // RFC 6455: payload_len == 126 means a 16-bit extended length follows.
 constexpr unsigned char kExtendedPayloadLen16 = 126;
 
 // Serves a prepared byte sequence to the frame parser.
 class BufferReader final : public engine::io::ReadableBase {
 public:
-    explicit BufferReader(std::string data)
-        : data_(std::move(data))
-    {}
+    explicit BufferReader(std::string data) : data_(std::move(data)) {}
 
     bool IsValid() const override { return true; }
 
@@ -55,6 +65,10 @@ public:
         std::memcpy(buf, data_.data() + pos_, count);
         pos_ += count;
         return count;
+    }
+
+    std::optional<size_t> ReadNoblock(void* buf, size_t len) override {
+        return ReadAll(buf, std::min<std::size_t>(len, 1), {});
     }
 
 private:
@@ -105,6 +119,41 @@ std::string MakeMaskedTextFragment(std::size_t payload_size, Final is_final) {
     return AppendMaskedPayload(std::move(frame), payload_size, kDataFill);
 }
 
+// A zero masking key keeps the payload readable on the wire.
+std::string MakeMaskedFrame(unsigned char first_byte, std::string_view payload) {
+    EXPECT_LE(payload.size(), kMaxControlPayload);
+    std::string frame{static_cast<char>(first_byte), static_cast<char>(kMasked | payload.size())};
+    frame.append(kMaskingKeySize, '\0');
+    frame.append(payload);
+    return frame;
+}
+
+std::string Repeat(std::string_view part, std::size_t count) {
+    std::string result;
+    for (std::size_t i = 0; i < count; ++i) {
+        result += part;
+    }
+    return result;
+}
+
+struct ParsedMessage {
+    websocket::CloseStatus status{};
+    std::string payload;
+};
+
+// Reads frames until a message is complete or the parser rejects one.
+ParsedMessage ReadMessage(std::string frames, unsigned max_payload_size, PerMessageDeflate* deflate = nullptr) {
+    BufferReader reader{std::move(frames)};
+    ParsedMessage result;
+    FrameParserState frame;
+    frame.payload = &result.payload;
+    do {
+        std::size_t payload_len = 0;
+        result.status = ReadWSFrame(frame, reader, max_payload_size, payload_len, deflate);
+    } while (result.status == websocket::CloseStatus::kNone && frame.waiting_continuation);
+    return result;
+}
+
 }  // namespace
 
 UTEST(WebsocketProtocol, PingWithExtendedLengthIsRejected) {
@@ -140,7 +189,11 @@ UTEST(WebsocketProtocol, PingWithinControlFrameLimitIsAccepted) {
     EXPECT_EQ(ReadWSFrame(frame, reader, kMaxPayloadSize, payload_len), websocket::CloseStatus::kNone);
     EXPECT_TRUE(frame.ping_received);
     EXPECT_EQ(payload_len, kMaxControlPayload);
-    EXPECT_EQ(payload, std::string(kMaxControlPayload, kPayloadFill));
+    EXPECT_TRUE(payload.empty());
+    EXPECT_EQ(
+        std::string_view(frame.control_payload.data(), payload_len),
+        std::string(kMaxControlPayload, kPayloadFill)
+    );
 }
 
 // A ping is allowed to arrive in the middle of a fragmented data message, so
@@ -162,9 +215,97 @@ UTEST(WebsocketProtocol, PingDuringFragmentedMessageKeepsDataSeparate) {
     ASSERT_EQ(ReadWSFrame(frame, reader, kMaxPayloadSize, payload_len), websocket::CloseStatus::kNone);
     EXPECT_TRUE(frame.ping_received);
     EXPECT_EQ(payload_len, kInterleavedFragmentSize);
-    EXPECT_EQ(payload.size(), kInterleavedFragmentSize * 2);
-    // the pong payload is the tail of the buffer and stays within the limit
-    EXPECT_EQ(payload.substr(payload.size() - payload_len), std::string(kInterleavedFragmentSize, kPayloadFill));
+    EXPECT_EQ(payload, std::string(kInterleavedFragmentSize, kDataFill));
+    EXPECT_EQ(
+        std::string_view(frame.control_payload.data(), payload_len),
+        std::string(kInterleavedFragmentSize, kPayloadFill)
+    );
+}
+
+UTEST(WebsocketProtocol, PartialHeaderCanResumeWithEitherReadMode) {
+    for (bool blocking : {false, true}) {
+        BufferReader reader{MakeMaskedTextFragment(3, Final::kYes)};
+        std::string payload;
+        FrameParserState frame;
+        frame.payload = &payload;
+        std::size_t len = 0;
+        EXPECT_FALSE(websocket::impl::ReadWSFrameDontWaitForHeader(frame, reader, kMaxPayloadSize, len));
+        if (blocking) {
+            EXPECT_EQ(ReadWSFrame(frame, reader, kMaxPayloadSize, len), websocket::CloseStatus::kNone);
+        } else {
+            EXPECT_EQ(
+                websocket::impl::ReadWSFrameDontWaitForHeader(frame, reader, kMaxPayloadSize, len),
+                websocket::CloseStatus::kNone
+            );
+        }
+        EXPECT_EQ(payload, "DDD");
+    }
+}
+
+UTEST(WebsocketProtocol, ReservedBitsRequireNegotiatedDataFrame) {
+    for (unsigned char first_byte : {0xc1, 0xc0, 0xc9, 0xa2, 0x92}) {
+        BufferReader reader{std::string{static_cast<char>(first_byte), '\0'}};
+        std::string payload;
+        FrameParserState frame;
+        frame.payload = &payload;
+        std::size_t len = 0;
+        EXPECT_EQ(ReadWSFrame(frame, reader, kMaxPayloadSize, len), websocket::CloseStatus::kProtocolError);
+    }
+}
+
+UTEST(WebsocketProtocol, FrameSequenceIsValidated) {
+    PerMessageDeflate deflate(DeflateOffer{});
+    const std::string invalid_sequences[] = {
+        // continuation of a message that was not started
+        MakeMaskedFrame(kFin | WSOpcodes::kContinuation, "x"),
+        // new message while a continuation is expected
+        MakeMaskedFrame(WSOpcodes::kText, "x") + MakeMaskedFrame(kFin | WSOpcodes::kText, "y"),
+        // fragmented control frame
+        MakeMaskedFrame(WSOpcodes::kPing, ""),
+        // RSV1 belongs to the first frame of a message only
+        MakeMaskedFrame(kRsv1 | WSOpcodes::kText, kDeflatedHello.substr(0, 3)) +
+            MakeMaskedFrame(kFin | kRsv1 | WSOpcodes::kContinuation, kDeflatedHello.substr(3)),
+    };
+    for (const auto& frames : invalid_sequences) {
+        EXPECT_EQ(ReadMessage(frames, kMaxPayloadSize, &deflate).status, websocket::CloseStatus::kProtocolError);
+    }
+}
+
+UTEST(WebsocketProtocol, CompressedMessageIsInflatedAcrossFragments) {
+    PerMessageDeflate deflate(DeflateOffer{});
+    const auto message = ReadMessage(
+        MakeMaskedFrame(kRsv1 | WSOpcodes::kText, kDeflatedHello.substr(0, 3)) + MakeShortPingFrame(1) +
+            MakeMaskedFrame(kFin | WSOpcodes::kContinuation, kDeflatedHello.substr(3)),
+        kMaxPayloadSize,
+        &deflate
+    );
+    EXPECT_EQ(message.status, websocket::CloseStatus::kNone);
+    EXPECT_EQ(message.payload, "Hello");
+
+    const auto empty = ReadMessage(MakeMaskedFrame(kFin | kRsv1 | WSOpcodes::kText, ""), kMaxPayloadSize, &deflate);
+    EXPECT_EQ(empty.status, websocket::CloseStatus::kNone);
+    EXPECT_TRUE(empty.payload.empty());
+}
+
+UTEST(WebsocketProtocol, CompressedMessageSizeIsLimited) {
+    constexpr unsigned kSmallLimit = 16;
+    constexpr std::size_t kBlocksPerFrame = kMaxControlPayload / kEmptyDeflateBlock.size();
+    const auto flushes = MakeMaskedFrame(WSOpcodes::kContinuation, Repeat(kEmptyDeflateBlock, kBlocksPerFrame));
+    const auto start = MakeMaskedFrame(kRsv1 | WSOpcodes::kText, "");
+    const auto finish = MakeMaskedFrame(kFin | WSOpcodes::kContinuation, kDeflatedHello);
+    PerMessageDeflate deflate(DeflateOffer{});
+
+    // Frequent flushes make the wire size exceed zlib's one-shot bound for a message that fits the limit.
+    const auto flushed = ReadMessage(start + flushes + finish, kSmallLimit, &deflate);
+    EXPECT_EQ(flushed.status, websocket::CloseStatus::kNone);
+    EXPECT_EQ(flushed.payload, "Hello");
+
+    const auto endless = ReadMessage(start + Repeat(flushes, 10) + finish, kSmallLimit, &deflate);
+    EXPECT_EQ(endless.status, websocket::CloseStatus::kTooBigData);
+
+    PerMessageDeflate fresh(DeflateOffer{});
+    const auto decoded = ReadMessage(MakeMaskedFrame(kFin | kRsv1 | WSOpcodes::kText, kDeflatedHello), 4, &fresh);
+    EXPECT_EQ(decoded.status, websocket::CloseStatus::kTooBigData);
 }
 
 TEST(WebsocketProtocol, ControlFrameHeaderKeepsPayloadLength) {
