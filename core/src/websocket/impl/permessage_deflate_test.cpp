@@ -54,13 +54,14 @@ TEST(WebsocketDeflate, StandardOffers) {
          std::string{kResponse} + "; client_no_context_takeover"},
     };
     for (const auto& [offer, response] : cases) {
-        const auto result = NegotiateDeflate(offer, false);
+        const auto result = NegotiateDeflate(offer, false, kMaxWindowBits);
         ASSERT_TRUE(result) << offer;
         EXPECT_EQ(result->Response(), response) << offer;
     }
     const auto fallback = NegotiateDeflate(
         R"(other; x=",permessage-deflate,", permessage-deflate; server_max_window_bits=8, permessage-deflate; server_max_window_bits="10")",
-        false
+        false,
+        kMaxWindowBits
     );
     ASSERT_TRUE(fallback);
     EXPECT_EQ(fallback->server_window_bits, 10);
@@ -79,7 +80,7 @@ TEST(WebsocketDeflate, DeclinesUnsupportedParameters) {
           "permessage-deflate; server_max_window_bits",
           "permessage-deflate;"})
     {
-        EXPECT_FALSE(NegotiateDeflate(offer, false)) << offer;
+        EXPECT_FALSE(NegotiateDeflate(offer, false, kMaxWindowBits)) << offer;
     }
 }
 
@@ -209,12 +210,42 @@ TEST(WebsocketDeflate, ConnectionsWithoutTakeoverShareOnlyTheDeflater) {
     EXPECT_LT(wide_result.size(), narrow_result.size());
 }
 
+TEST(WebsocketDeflate, MemoryLevelAppliesToDedicatedAndSharedDeflaters) {
+    const auto block = RandomBytes(4096);
+    const auto text = block + block;
+    std::string previous;
+    for (const int mem_level : {kDefaultMemLevel, 1, kDefaultMemLevel}) {
+        PerMessageDeflate dedicated(DeflateOffer{.server_context_takeover = true, .mem_level = mem_level});
+        PerMessageDeflate shared(DeflateOffer{.mem_level = mem_level});
+        const auto result = Compress(dedicated, text);
+        ASSERT_FALSE(result.empty());
+        EXPECT_EQ(Compress(shared, text), result);
+        EXPECT_NE(result, previous);
+        previous = result;
+    }
+}
+
 TEST(WebsocketDeflate, ConfigErrorsTellHowToFix) {
-    EXPECT_NO_THROW(CheckDeflateConfig(false, false, kDefaultDeflateLevel));
-    EXPECT_NO_THROW(CheckDeflateConfig(true, true, kMaxDeflateLevel));
-    EXPECT_THROW(CheckDeflateConfig(false, true, kDefaultDeflateLevel), std::runtime_error);
-    EXPECT_THROW(CheckDeflateConfig(true, false, kMinDeflateLevel - 1), std::runtime_error);
-    EXPECT_THROW(CheckDeflateConfig(true, false, kMaxDeflateLevel + 1), std::runtime_error);
+    EXPECT_NO_THROW(CheckDeflateConfig(true, true, kDefaultDeflateLevel, kMinServerWindowBits, 1));
+    EXPECT_NO_THROW(CheckDeflateConfig(true, true, kDefaultDeflateLevel, kMaxWindowBits, MAX_MEM_LEVEL));
+    EXPECT_THROW(CheckDeflateConfig(true, true, kDefaultDeflateLevel, kMinServerWindowBits - 1, 5), std::runtime_error);
+    EXPECT_THROW(CheckDeflateConfig(true, true, kDefaultDeflateLevel, kMaxWindowBits + 1, 5), std::runtime_error);
+    EXPECT_THROW(CheckDeflateConfig(true, true, kDefaultDeflateLevel, 12, 0), std::runtime_error);
+    EXPECT_THROW(CheckDeflateConfig(true, true, kDefaultDeflateLevel, 12, MAX_MEM_LEVEL + 1), std::runtime_error);
+    EXPECT_NO_THROW(CheckDeflateConfig(false, false, kDefaultDeflateLevel, kMaxWindowBits, kDefaultMemLevel));
+    EXPECT_NO_THROW(CheckDeflateConfig(true, true, kMaxDeflateLevel, kMaxWindowBits, kDefaultMemLevel));
+    EXPECT_THROW(
+        CheckDeflateConfig(false, true, kDefaultDeflateLevel, kMaxWindowBits, kDefaultMemLevel),
+        std::runtime_error
+    );
+    EXPECT_THROW(
+        CheckDeflateConfig(true, false, kMinDeflateLevel - 1, kMaxWindowBits, kDefaultMemLevel),
+        std::runtime_error
+    );
+    EXPECT_THROW(
+        CheckDeflateConfig(true, false, kMaxDeflateLevel + 1, kMaxWindowBits, kDefaultMemLevel),
+        std::runtime_error
+    );
 }
 
 }  // namespace websocket::impl

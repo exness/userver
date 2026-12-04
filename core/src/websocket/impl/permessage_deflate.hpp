@@ -19,18 +19,34 @@ inline constexpr int kMinDeflateLevel = Z_BEST_SPEED;
 inline constexpr int kMaxDeflateLevel = Z_BEST_COMPRESSION;
 inline constexpr int kDefaultDeflateLevel = 6;
 
+// zlib cannot produce raw DEFLATE with an 8-bit window.
+inline constexpr int kMinServerWindowBits = 9;
+inline constexpr int kMaxWindowBits = 15;
+inline constexpr int kDefaultMemLevel = 8;
+
 // Throws std::runtime_error that tells how to fix an invalid combination of the handler static config options.
-void CheckDeflateConfig(bool enabled, bool server_context_takeover, int compression_level);
+void CheckDeflateConfig(
+    bool enabled,
+    bool server_context_takeover,
+    int compression_level,
+    int server_window_bits,
+    int mem_level
+);
 
 struct DeflateOffer {
     std::optional<int> server_window_bits{};
     bool server_context_takeover{false};
     bool client_context_takeover{true};
     int compression_level{kDefaultDeflateLevel};
+    int mem_level{kDefaultMemLevel};
     std::string Response() const;
 };
 
-std::optional<DeflateOffer> NegotiateDeflate(std::string_view offers, bool server_context_takeover);
+std::optional<DeflateOffer> NegotiateDeflate(
+    std::string_view offers,
+    bool server_context_takeover,
+    int server_max_window_bits
+);
 
 std::shared_ptr<WebSocketConnection> MakeDeflateServerConnection(
     std::unique_ptr<engine::io::RwBase> socket,
@@ -59,6 +75,7 @@ private:
 
     int server_window_bits_;
     int compression_level_;
+    int mem_level_;
     bool client_context_takeover_;
     // Last window of plaintext from compressed messages, used to recover after a plain-frame fallback.
     boost::circular_buffer<Bytef> sent_history_;

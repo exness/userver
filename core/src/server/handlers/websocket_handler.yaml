@@ -16,11 +16,23 @@ properties:
         default: false
     permessage-deflate-server-context-takeover:
         type: boolean
-        description: Reuse the server compression dictionary across messages on one connection when the client permits it. Most of the saving on streams of small similar messages comes from this option, at the cost of about 300 KiB of compression state per connection. Requires permessage-deflate.
+        description: Reuse the server compression dictionary across messages on one connection when the client permits it. Most of the saving on streams of small similar messages comes from this option, at the cost of about 300 KiB per connection at the default window and memory levels. Requires permessage-deflate.
         default: false
     permessage-deflate-level:
         type: integer
         description: zlib compression level of outgoing messages, from 1 (fastest) to 9 (smallest output). Used only with permessage-deflate.
         default: 6
+        minimum: 1
+        maximum: 9
+    permessage-deflate-server-max-window-bits:
+        type: integer
+        description: Maximum outgoing DEFLATE history window, in bits (window size is 2 to this power in bytes). A smaller client limit takes precedence.
+        default: 15
+        minimum: 9
+        maximum: 15
+    permessage-deflate-mem-level:
+        type: integer
+        description: zlib memory level for outgoing messages. Lower values use less compressor memory and can reduce compression efficiency.
+        default: 8
         minimum: 1
         maximum: 9

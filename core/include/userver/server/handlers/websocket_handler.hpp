@@ -72,6 +72,8 @@ private:
     bool permessage_deflate_;
     bool server_context_takeover_;
     int permessage_deflate_level_;
+    int server_max_window_bits_;
+    int permessage_deflate_mem_level_;
     mutable websocket::Statistics stats_;
 };
 

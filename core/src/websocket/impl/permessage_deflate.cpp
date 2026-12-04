@@ -18,10 +18,6 @@ namespace websocket::impl {
 namespace {
 
 constexpr int kMinWindowBits = 8;
-// zlib cannot produce raw DEFLATE with an 8-bit window.
-constexpr int kMinServerWindowBits = 9;
-constexpr int kMaxWindowBits = 15;
-constexpr int kMemLevel = 8;  // zlib default
 // A fixed Huffman block header plus its end-of-block code: what short text costs
 // while the shared dictionary has nothing to match it against yet.
 constexpr std::size_t kDictionarySeedOverhead = 2;
@@ -63,7 +59,11 @@ std::optional<int> WindowBits(std::string_view value) {
     return bits;
 }
 
-std::optional<DeflateOffer> ParseOffer(std::string_view offer, bool server_context_takeover) {
+std::optional<DeflateOffer> ParseOffer(
+    std::string_view offer,
+    bool server_context_takeover,
+    int server_max_window_bits
+) {
     if (offer.empty() || offer.back() == ';' || NextPart(offer, ';') != "permessage-deflate") {
         return {};
     }
@@ -76,6 +76,9 @@ std::optional<DeflateOffer> ParseOffer(std::string_view offer, bool server_conte
     std::array<bool, kNames.size()> seen{};
     DeflateOffer result;
     result.server_context_takeover = server_context_takeover;
+    if (server_max_window_bits < kMaxWindowBits) {
+        result.server_window_bits = server_max_window_bits;
+    }
     while (!offer.empty()) {
         auto parameter = NextPart(offer, ';');
         const auto pos = parameter.find('=');
@@ -111,7 +114,7 @@ std::optional<DeflateOffer> ParseOffer(std::string_view offer, bool server_conte
                 if (*bits < kMinServerWindowBits) {
                     return {};
                 }
-                result.server_window_bits = *bits;
+                result.server_window_bits = std::min(*bits, server_max_window_bits);
             }
         }
     }
@@ -120,11 +123,11 @@ std::optional<DeflateOffer> ParseOffer(std::string_view offer, bool server_conte
 
 // Makes the deflater ready for a stream that shares nothing with the previous one.
 // Returns what failed, or an empty string.
-std::string_view StartDeflateStream(z_stream& deflater, int level, int window_bits) {
+std::string_view StartDeflateStream(z_stream& deflater, int level, int window_bits, int mem_level) {
     if (deflater.state) {
         return deflateReset(&deflater) == Z_OK ? std::string_view{} : "cannot reset the deflater";
     }
-    const auto status = deflateInit2(&deflater, level, Z_DEFLATED, -window_bits, kMemLevel, Z_DEFAULT_STRATEGY);
+    const auto status = deflateInit2(&deflater, level, Z_DEFLATED, -window_bits, mem_level, Z_DEFAULT_STRATEGY);
     return status == Z_OK ? std::string_view{} : "cannot initialize the deflater";
 }
 
@@ -163,14 +166,21 @@ public:
         }
     }
 
-    std::string_view Deflate(int level, int window_bits, utils::span<const std::byte> input, std::string& result) {
-        if (stream_.state && (level != level_ || window_bits != window_bits_)) {
-            // zlib cannot change the window size of an existing deflater.
+    std::string_view Deflate(
+        int level,
+        int window_bits,
+        int mem_level,
+        utils::span<const std::byte> input,
+        std::string& result
+    ) {
+        if (stream_.state && (level != level_ || window_bits != window_bits_ || mem_level != mem_level_)) {
+            // Reset retains the original buffer sizes and compression settings.
             deflateEnd(&stream_);
         }
         level_ = level;
         window_bits_ = window_bits;
-        if (const auto failure = StartDeflateStream(stream_, level, window_bits); !failure.empty()) {
+        mem_level_ = mem_level;
+        if (const auto failure = StartDeflateStream(stream_, level, window_bits, mem_level); !failure.empty()) {
             return failure;
         }
         return DeflateMessage(stream_, input, result);
@@ -180,13 +190,20 @@ private:
     z_stream stream_{};
     int level_{};
     int window_bits_{};
+    int mem_level_{};
 };
 
 compiler::ThreadLocal local_deflater = [] { return ThreadDeflater{}; };
 
 }  // namespace
 
-void CheckDeflateConfig(bool enabled, bool server_context_takeover, int compression_level) {
+void CheckDeflateConfig(
+    bool enabled,
+    bool server_context_takeover,
+    int compression_level,
+    int server_window_bits,
+    int mem_level
+) {
     if (server_context_takeover && !enabled) {
         throw std::runtime_error(
             "'permessage-deflate-server-context-takeover: true' has no effect without compression. "
@@ -205,11 +222,34 @@ void CheckDeflateConfig(bool enabled, bool server_context_takeover, int compress
             )
         );
     }
+    if (server_window_bits < kMinServerWindowBits || server_window_bits > kMaxWindowBits) {
+        throw std::runtime_error(
+            fmt::format(
+                "Set 'permessage-deflate-server-max-window-bits' to a value from {} to {} (got {}).",
+                kMinServerWindowBits,
+                kMaxWindowBits,
+                server_window_bits
+            )
+        );
+    }
+    if (mem_level < 1 || mem_level > MAX_MEM_LEVEL) {
+        throw std::runtime_error(
+            fmt::format(
+                "Set 'permessage-deflate-mem-level' to a value from 1 to {} (got {}).",
+                MAX_MEM_LEVEL,
+                mem_level
+            )
+        );
+    }
 }
 
-std::optional<DeflateOffer> NegotiateDeflate(std::string_view offers, bool server_context_takeover) {
+std::optional<DeflateOffer> NegotiateDeflate(
+    std::string_view offers,
+    bool server_context_takeover,
+    int server_max_window_bits
+) {
     while (!offers.empty()) {
-        if (auto match = ParseOffer(NextPart(offers, ','), server_context_takeover)) {
+        if (auto match = ParseOffer(NextPart(offers, ','), server_context_takeover, server_max_window_bits)) {
             return match;
         }
     }
@@ -233,6 +273,7 @@ std::string DeflateOffer::Response() const {
 PerMessageDeflate::PerMessageDeflate(const DeflateOffer& offer)
     : server_window_bits_(offer.server_window_bits.value_or(kMaxWindowBits)),
       compression_level_(offer.compression_level),
+      mem_level_(offer.mem_level),
       client_context_takeover_(offer.client_context_takeover),
       sent_history_(offer.server_context_takeover ? std::size_t{1} << server_window_bits_ : 0) {}
 
@@ -257,7 +298,7 @@ std::string PerMessageDeflate::CompressIfSmaller(utils::span<const std::byte> pa
     } else {
         // Logging may switch the coroutine to another thread, so it waits until the deflater is released.
         auto deflater = local_deflater.Use();
-        failure = deflater->Deflate(compression_level_, server_window_bits_, payload, result);
+        failure = deflater->Deflate(compression_level_, server_window_bits_, mem_level_, payload, result);
     }
     if (!failure.empty()) {
         // A plain frame is always valid, so a zlib failure must not fail the send.
@@ -282,7 +323,7 @@ std::string PerMessageDeflate::CompressIfSmaller(utils::span<const std::byte> pa
 
 std::string_view PerMessageDeflate::DeflateWithHistory(utils::span<const std::byte> input, std::string& result) {
     if (!encoder_.state || restore_history_) {
-        const auto failure = StartDeflateStream(encoder_, compression_level_, server_window_bits_);
+        const auto failure = StartDeflateStream(encoder_, compression_level_, server_window_bits_, mem_level_);
         if (!failure.empty()) {
             return failure;
         }

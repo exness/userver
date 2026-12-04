@@ -33,8 +33,18 @@ WebsocketHandlerBase::WebsocketHandlerBase(
       config_(config.As<websocket::Config>()),
       permessage_deflate_(config["permessage-deflate"].As<bool>(false)),
       server_context_takeover_(config["permessage-deflate-server-context-takeover"].As<bool>(false)),
-      permessage_deflate_level_(config["permessage-deflate-level"].As<int>(websocket::impl::kDefaultDeflateLevel)) {
-    websocket::impl::CheckDeflateConfig(permessage_deflate_, server_context_takeover_, permessage_deflate_level_);
+      permessage_deflate_level_(config["permessage-deflate-level"].As<int>(websocket::impl::kDefaultDeflateLevel)),
+      server_max_window_bits_(
+          config["permessage-deflate-server-max-window-bits"].As<int>(websocket::impl::kMaxWindowBits)
+      ),
+      permessage_deflate_mem_level_(config["permessage-deflate-mem-level"].As<int>(websocket::impl::kDefaultMemLevel)) {
+    websocket::impl::CheckDeflateConfig(
+        permessage_deflate_,
+        server_context_takeover_,
+        permessage_deflate_level_,
+        server_max_window_bits_,
+        permessage_deflate_mem_level_
+    );
     utils::statistics::RegisterWriterScope(context, "ws." + config.Name(), [this](utils::statistics::Writer& writer) {
         WriteMetrics(writer);
     });
@@ -86,9 +96,14 @@ void WebsocketHandlerBase::HandleWebsocketRequest(
     const auto extensions = USERVER_NAMESPACE::http::headers::kWebsocketExtensions;
     std::optional<websocket::impl::DeflateOffer> offer;
     if (permessage_deflate_ && !response.HasHeader(extensions)) {
-        offer = websocket::impl::NegotiateDeflate(request.GetHeader(extensions), server_context_takeover_);
+        offer = websocket::impl::NegotiateDeflate(
+            request.GetHeader(extensions),
+            server_context_takeover_,
+            server_max_window_bits_
+        );
         if (offer) {
             offer->compression_level = permessage_deflate_level_;
+            offer->mem_level = permessage_deflate_mem_level_;
             response.SetHeader(extensions, offer->Response());
         }
     }

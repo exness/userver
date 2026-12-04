@@ -80,10 +80,10 @@ async def test_compressed_wire_size(service_port):
         assert wire.frames == [(websockets.frames.OP_BINARY, False, 1)]
 
 
-@pytest.mark.parametrize('bits', [10, 15])
+@pytest.mark.parametrize('offered_bits, bits', [(None, 12), (10, 10), (15, 12)])
 @pytest.mark.parametrize('require_reset', [False, True])
-async def test_server_context_takeover(service_port, bits, require_reset):
-    extension = ClientPerMessageDeflateFactory(server_max_window_bits=bits, server_no_context_takeover=require_reset)
+async def test_server_context_takeover(service_port, offered_bits, bits, require_reset):
+    extension = ClientPerMessageDeflateFactory(server_max_window_bits=offered_bits, server_no_context_takeover=require_reset)
     async with websockets.connect(
         f'ws://localhost:{service_port}/handler-alt', extensions=[extension], compression=None,
     ) as ws:
