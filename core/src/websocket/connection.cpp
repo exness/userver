@@ -1,5 +1,7 @@
 #include <userver/websocket/connection.hpp>
 
+#include "impl/permessage_deflate.hpp"
+
 #include <atomic>
 #include <vector>
 
@@ -83,6 +85,8 @@ private:
     impl::FrameParserState frame_;
 
     Config config_;
+    std::unique_ptr<impl::PerMessageDeflate> deflate_;
+    std::string partial_message_;
 
     std::atomic<std::size_t> ping_pending_count_{0};
 
@@ -93,13 +97,14 @@ public:
         std::unique_ptr<engine::io::RwBase> io,
         const engine::io::Sockaddr& remote_addr,
         const Config& config,
-        impl::frames::Masked need_data_masking
+        impl::frames::Masked need_data_masking,
+        std::optional<impl::DeflateOffer> offer = {}
     )
         : io_(std::move(io)),
           remote_addr_(remote_addr),
           config_(config),
-          need_data_masking_(need_data_masking)
-    {}
+          deflate_(offer ? std::make_unique<impl::PerMessageDeflate>(*offer) : nullptr),
+          need_data_masking_(need_data_masking) {}
 
     ~WebSocketConnectionImpl() override { LOG_TRACE() << "Websocket connection closed"; }
 
@@ -118,6 +123,7 @@ public:
             const auto
                 frame = impl::frames::MakeControlFrame(impl::WSOpcodes::kPong, message.data.size(), need_data_masking_);
 
+            stats_.wire_bytes_sent += utils::statistics::Rate{message.data.size()};
             SendFrame(*io_, frame, message.data, need_data_masking_);
         } else if (message.close_status == CloseStatus::kNone) {
             const auto frame = impl::frames::MakeControlFrame(impl::WSOpcodes::kClose, 0, need_data_masking_);
@@ -132,9 +138,16 @@ public:
                 frame = impl::frames::MakeControlFrame(impl::WSOpcodes::kClose, payload.size(), need_data_masking_);
 
             SendFrame(*io_, frame, payload, need_data_masking_);
-        } else if (!message.data.empty()) {
+        } else {
             auto continuation = impl::frames::Continuation::kNo;
             utils::span<const std::byte> data_to_send{message.data};
+
+            const auto encoded = deflate_ ? deflate_->CompressIfSmaller(message.data) : std::string{};
+            const bool compressed = !encoded.empty();
+            if (compressed) {
+                data_to_send = MakeBinarySpan(encoded);
+            }
+            stats_.wire_bytes_sent += utils::statistics::Rate{data_to_send.size()};
 
             // Send fragments
             while (data_to_send.size() > config_.fragment_size && config_.fragment_size > 0) {
@@ -144,7 +157,8 @@ public:
                     message.opcode == impl::WSOpcodes::kText,
                     continuation,
                     impl::frames::Final::kNo,
-                    need_data_masking_
+                    need_data_masking_,
+                    compressed
                 );
 
                 SendFrame(*io_, {frame.data(), frame.size()}, fragment, need_data_masking_);
@@ -158,7 +172,8 @@ public:
                 message.opcode == impl::WSOpcodes::kText,
                 continuation,
                 impl::frames::Final::kYes,
-                need_data_masking_
+                need_data_masking_,
+                compressed
             );
             SendFrame(*io_, {frame.data(), frame.size()}, data_to_send, need_data_masking_);
         }
@@ -195,6 +210,9 @@ public:
     bool RecvImpl(Message& msg, bool do_not_wait_for_message_header) {
         msg.data.resize(0);  // do not call .clear() to keep the allocated memory
         msg.close_status = std::nullopt;
+        if (frame_.waiting_continuation) {
+            msg.data.swap(partial_message_);
+        }
         frame_.payload = &msg.data;
 
         while (true) {
@@ -203,14 +221,17 @@ public:
 
             if (do_not_wait_for_message_header) {
                 const auto opt_status_raw =
-                    ReadWSFrameDontWaitForHeader(frame_, *io_, config_.max_remote_payload, payload_len);
+                    ReadWSFrameDontWaitForHeader(frame_, *io_, config_.max_remote_payload, payload_len, deflate_.get());
                 if (!opt_status_raw) {
+                    if (frame_.waiting_continuation) {
+                        msg.data.swap(partial_message_);
+                    }
                     return false;
                 }
                 status_raw = *opt_status_raw;
             } else {
                 // ReadWSFrame() returns kGoingAway in case of task cancellation
-                status_raw = ReadWSFrame(frame_, *io_, config_.max_remote_payload, payload_len);
+                status_raw = ReadWSFrame(frame_, *io_, config_.max_remote_payload, payload_len, deflate_.get());
             }
 
             const auto status = static_cast<CloseStatusInt>(status_raw);
@@ -237,12 +258,9 @@ public:
             }
 
             if (frame_.ping_received) {
-                // the ping payload is the tail of the buffer, the rest belongs to a
-                // data message that is still being assembled
-                const auto ping_payload = MakeBinarySpan(*frame_.payload).last(payload_len);
+                const auto ping_payload = MakeBinarySpan(utils::span{frame_.control_payload}.first(payload_len));
                 MessageExtended pong_msg{ping_payload, impl::WSOpcodes::kPong, {}};
                 SendExtended(pong_msg);
-                frame_.payload->resize(frame_.payload->size() - payload_len);
                 frame_.ping_received = false;
                 continue;
             }
@@ -258,6 +276,9 @@ public:
             msg.is_text = frame_.is_text;
             stats_.msg_recv++;
             stats_.bytes_recv += utils::statistics::Rate{msg.data.size()};
+            stats_.wire_bytes_recv += utils::statistics::Rate{
+                frame_.compressed ? frame_.compressed_bytes : msg.data.size()
+            };
             return true;
         }
     }
@@ -288,6 +309,8 @@ public:
         stats.msg_recv += stats_.msg_recv;
         stats.bytes_sent += stats_.bytes_sent;
         stats.bytes_recv += stats_.bytes_recv;
+        stats.wire_bytes_sent += stats_.wire_bytes_sent;
+        stats.wire_bytes_recv += stats_.wire_bytes_recv;
     }
 
     engine::io::ReadAwaiter& ReadAwaiter() override { return io_->GetReadableBase(); }
@@ -306,6 +329,16 @@ std::shared_ptr<WebSocketConnection> MakeServerWebSocketConnection(
 ) {
     return std::make_shared<
         WebSocketConnectionImpl>(std::move(socket), std::move(peer_name), config, impl::frames::Masked::kNo);
+}
+
+std::shared_ptr<WebSocketConnection> impl::MakeDeflateServerConnection(
+    std::unique_ptr<engine::io::RwBase> socket,
+    engine::io::Sockaddr peer,
+    const Config& config,
+    const impl::DeflateOffer& offer
+) {
+    return std::make_shared<
+        WebSocketConnectionImpl>(std::move(socket), peer, config, impl::frames::Masked::kNo, offer);
 }
 
 std::shared_ptr<WebSocketConnection> MakeClientWebSocketConnection(

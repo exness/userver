@@ -196,8 +196,6 @@ HttpResponse WebSocketUpgradeWithPingThenText(const HttpRequest& request) {
 }
 
 HttpResponse WebSocketUpgradeWithPongThenText(const HttpRequest& request) {
-    // Empty pong payload: a non-empty body would stay in Message::data (unlike ping)
-    // and make the following text frame look like a protocol error.
     return MakeUpgradeResponse(
         request,
         MakeUnmaskedControlFrame(WSOpcodes::kPong, "") + MakeUnmaskedTextFrame("after-pong")
@@ -242,7 +240,7 @@ std::optional<std::string> TryExtractMaskedPongPayload(std::string_view data) {
                 return std::nullopt;
             }
             if (frame.pong_received) {
-                return payload.substr(payload.size() - payload_len);
+                return std::string(frame.control_payload.data(), payload_len);
             }
             if (frame.closed) {
                 return std::nullopt;

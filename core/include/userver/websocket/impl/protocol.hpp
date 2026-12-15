@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <optional>
 #include <string>
 
@@ -61,6 +62,8 @@ union WSHeader {
 static_assert(sizeof(WSHeader) == 2);
 
 constexpr inline unsigned int kMaxFrameHeaderSize = sizeof(WSHeader) + sizeof(uint64_t);
+// RFC 6455: a control frame carries at most 125 bytes of payload.
+constexpr inline std::size_t kMaxControlPayloadSize = 125;
 
 namespace frames {
 
@@ -97,7 +100,8 @@ boost::container::small_vector<char, impl::kMaxFrameHeaderSize> DataFrameHeader(
     bool is_text,
     Continuation is_continuation,
     Final is_final,
-    Masked is_masked
+    Masked is_masked,
+    bool compressed = false
 );
 
 std::array<char, sizeof(WSHeader)> MakeControlFrame(WSOpcodes opcode, std::size_t payload_len, Masked is_masked);
@@ -106,7 +110,13 @@ std::array<char, sizeof(WSHeader)> MakeControlFrame(WSOpcodes opcode, std::size_
 
 std::string WebsocketSecAnswer(std::string_view sec_key);
 
+class PerMessageDeflate;
+
 struct FrameParserState {
+    bool compressed = false;
+    WSHeader partial_header{};
+    std::array<char, kMaxControlPayloadSize> control_payload{};
+    std::size_t compressed_bytes = 0;
     bool closed = false;
     bool ping_received = false;
     bool pong_received = false;
@@ -118,18 +128,21 @@ struct FrameParserState {
     std::string* payload = nullptr;
 };
 
+// Compressed frames are a protocol error unless the negotiated `deflate` codec is passed.
 CloseStatus ReadWSFrame(
     FrameParserState& frame,
     engine::io::ReadableBase& io,
     unsigned max_payload_size,
-    std::size_t& payload_len
+    std::size_t& payload_len,
+    PerMessageDeflate* deflate = nullptr
 );
 
 std::optional<CloseStatus> ReadWSFrameDontWaitForHeader(
     FrameParserState& frame,
     engine::io::ReadableBase& io,
     unsigned max_payload_size,
-    std::size_t& payload_len
+    std::size_t& payload_len,
+    PerMessageDeflate* deflate = nullptr
 );
 
 }  // namespace websocket::impl

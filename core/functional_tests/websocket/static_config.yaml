@@ -22,12 +22,17 @@ components_manager:
                     overflow_behavior: discard  # Drop logs if the system is too busy to write them down.
 
         websocket-handler:  # Finally! Websocket handler.
+            permessage-deflate: true
             path: /chat  # Registering handlers '/*' find files.
             method: GET  # Handle only GET requests.
             task_processor: main-task-processor  # Run it on CPU bound task processor
             max-remote-payload: 100000
             fragment-size: 10
         websocket-handler-alt:  # Finally! Websocket handler.
+            permessage-deflate: true
+            permessage-deflate-server-context-takeover: true
+            permessage-deflate-server-max-window-bits: 12
+            permessage-deflate-mem-level: 5
             path: /handler-alt  # Registering handlers '/*' find files.
             method: GET  # Handle only GET requests.
             task_processor: main-task-processor  # Run it on CPU bound task processor

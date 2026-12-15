@@ -31,6 +31,10 @@ struct Statistics final {
     utils::statistics::RateCounter msg_recv{};
     utils::statistics::RateCounter bytes_sent{};
     utils::statistics::RateCounter bytes_recv{};
+    /// Payload bytes on the wire: less than bytes_sent / bytes_recv when
+    /// messages are compressed with permessage-deflate.
+    utils::statistics::RateCounter wire_bytes_sent{};
+    utils::statistics::RateCounter wire_bytes_recv{};
 };
 
 /// @brief Main class for Websocket connection
