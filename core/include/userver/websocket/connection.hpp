@@ -31,6 +31,10 @@ struct Statistics final {
     utils::statistics::RateCounter msg_recv{};
     utils::statistics::RateCounter bytes_sent{};
     utils::statistics::RateCounter bytes_recv{};
+    /// Outgoing payload bytes after compression, excluding frame headers and masking keys.
+    utils::statistics::RateCounter wire_bytes_sent{};
+    /// Incoming data message bytes before decompression, excluding frame headers and masking keys.
+    utils::statistics::RateCounter wire_bytes_recv{};
 };
 
 /// @brief Main class for Websocket connection

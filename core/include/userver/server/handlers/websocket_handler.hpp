@@ -7,6 +7,7 @@
 #include <userver/components/component_context.hpp>
 #include <userver/server/handlers/http_handler_base.hpp>
 #include <userver/websocket/connection.hpp>
+#include <userver/websocket/impl/deflate_config.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -16,7 +17,7 @@ namespace server::handlers {
 ///
 /// @brief Base class for WebSocket handler
 ///
-/// ## Static options of server::websocket::WebsocketHandlerBase :
+/// ## Static options of server::handlers::WebsocketHandlerBase :
 /// @include{doc} scripts/docs/en/components_schema/core/src/server/handlers/websocket_handler.md
 ///
 /// Options inherited from @ref server::handlers::HttpHandlerBase :
@@ -69,6 +70,7 @@ protected:
 
 private:
     websocket::Config config_;
+    websocket::impl::DeflateConfig deflate_config_;
     mutable websocket::Statistics stats_;
 };
 
