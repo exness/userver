@@ -192,12 +192,6 @@ compiler::ThreadLocal local_deflater = [] { return ThreadDeflater{}; };
 }  // namespace
 
 void DeflateConfig::Validate() const {
-    if (server_context_takeover && !enabled) {
-        throw std::runtime_error(
-            "'permessage-deflate-server-context-takeover: true' has no effect without compression. "
-            "Set 'permessage-deflate: true' or remove 'permessage-deflate-server-context-takeover'."
-        );
-    }
     if (compression_level < kMinDeflateLevel || compression_level > kMaxDeflateLevel) {
         throw std::runtime_error(
             fmt::format(

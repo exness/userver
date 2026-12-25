@@ -35,10 +35,12 @@ WebsocketHandlerBase::WebsocketHandlerBase(
       config_(config.As<websocket::Config>()),
       deflate_config_{
           .enabled = config["permessage-deflate"].As<bool>(false),
-          .server_context_takeover = config["permessage-deflate-server-context-takeover"].As<bool>(false),
+          .server_context_takeover =
+              config["permessage-deflate-server-context-takeover"]
+                  .As<bool>(websocket::impl::kDefaultServerContextTakeover),
           .compression_level = config["permessage-deflate-level"].As<int>(websocket::impl::kDefaultDeflateLevel),
           .server_window_bits =
-              config["permessage-deflate-server-max-window-bits"].As<int>(websocket::impl::kMaxWindowBits),
+              config["permessage-deflate-server-max-window-bits"].As<int>(websocket::impl::kDefaultServerWindowBits),
           .mem_level = config["permessage-deflate-mem-level"].As<int>(websocket::impl::kDefaultMemLevel),
       } {
     deflate_config_.Validate();

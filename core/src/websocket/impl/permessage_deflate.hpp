@@ -22,6 +22,7 @@ inline constexpr int kMaxDeflateLevel = Z_BEST_COMPRESSION;
 
 // zlib cannot produce raw DEFLATE with an 8-bit window.
 inline constexpr int kMinServerWindowBits = 9;
+inline constexpr int kMaxWindowBits = 15;
 
 struct DeflateOffer {
     std::optional<int> server_window_bits{};

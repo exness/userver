@@ -41,10 +41,12 @@ Set `permessage-deflate: true` on a WebSocket handler to negotiate
 Compression is disabled by default. The handler receives decoded messages, and
 `max-remote-payload` limits the total decoded size across fragments.
 
-The default outgoing compression level is 3. For streams of similar messages,
-`permessage-deflate-server-context-takeover: true` lets the server reuse its
-dictionary within a connection if the client allows it. This uses additional
-memory per connection. Avoid compressing secrets together with untrusted input
+When enabled, outgoing compression defaults to level 3, a 12-bit window (4 KiB),
+and zlib memory level 5. The server reuses the compression dictionary across
+messages on the same connection unless the client requests a reset. Set
+`permessage-deflate-server-context-takeover: false` to reset it after every message.
+
+Avoid compressing secrets together with untrusted input
 as described in [RFC 7692, Section 8](https://www.rfc-editor.org/rfc/rfc7692.html#section-8).
 
 ### int main()

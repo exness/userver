@@ -27,6 +27,9 @@ components_manager:
 
         websocket-handler:  # Finally! Websocket handler.
             permessage-deflate: true
+            permessage-deflate-server-context-takeover: false
+            permessage-deflate-server-max-window-bits: 15
+            permessage-deflate-mem-level: 8
             path: /chat  # Registering handlers '/*' find files.
             method: GET  # Handle only GET requests.
             task_processor: main-task-processor  # Run it on CPU bound task processor
@@ -34,9 +37,6 @@ components_manager:
             fragment-size: 10
         websocket-handler-alt:  # Finally! Websocket handler.
             permessage-deflate: true
-            permessage-deflate-server-context-takeover: true
-            permessage-deflate-server-max-window-bits: 12
-            permessage-deflate-mem-level: 5
             path: /handler-alt  # Registering handlers '/*' find files.
             method: GET  # Handle only GET requests.
             task_processor: main-task-processor  # Run it on CPU bound task processor

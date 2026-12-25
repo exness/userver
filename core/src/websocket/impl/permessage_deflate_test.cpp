@@ -47,18 +47,19 @@ std::string RandomBytes(std::size_t size) {
 }  // namespace
 
 TEST(WebsocketDeflate, StandardOffers) {
-    constexpr std::string_view kResponse = "permessage-deflate; server_no_context_takeover";
-    const std::pair<std::string_view, std::string> cases[] = {
-        {"permessage-deflate", std::string{kResponse}},
-        {"permessage-deflate; client_max_window_bits", std::string{kResponse}},
+    constexpr std::string_view kResponse = "permessage-deflate; server_max_window_bits=12";
+    const std::pair<std::string_view, std::string_view> cases[] = {
+        {"permessage-deflate", kResponse},
+        {"permessage-deflate; client_max_window_bits", kResponse},
         {"permessage-deflate; client_no_context_takeover; server_no_context_takeover",
-         std::string{kResponse} + "; client_no_context_takeover"},
+         "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=12"},
     };
     for (const auto& [offer, response] : cases) {
         const auto result = NegotiateDeflate(offer, {.enabled = true});
         ASSERT_TRUE(result) << offer;
         EXPECT_EQ(result->Response(), response) << offer;
         EXPECT_EQ(result->compression_level, 3);
+        EXPECT_EQ(result->mem_level, 5);
     }
     const auto fallback = NegotiateDeflate(
         R"(other; x=",permessage-deflate,", permessage-deflate; server_max_window_bits=8, permessage-deflate; server_max_window_bits="10")",
@@ -246,7 +247,6 @@ TEST(WebsocketDeflate, ValidSettingsIncludeRangeBoundaries) {
 }
 
 TEST(WebsocketDeflate, InvalidSettingsAreRejected) {
-    EXPECT_THROW(DeflateConfig{.server_context_takeover = true}.Validate(), std::runtime_error);
     for (const int level : {kMinDeflateLevel - 1, kMaxDeflateLevel + 1}) {
         EXPECT_THROW(DeflateConfig{.compression_level = level}.Validate(), std::runtime_error);
     }
