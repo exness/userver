@@ -1,14 +1,18 @@
 #include <userver/utils/text_light.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <climits>
+#include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
-#include <boost/algorithm/string/constants.hpp>
-#include <boost/algorithm/string/join.hpp>
-#include <boost/algorithm/string/split.hpp>
-#include <boost/algorithm/string/trim.hpp>
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <userver/utils/assert.hpp>
 
@@ -18,51 +22,62 @@ USERVER_NAMESPACE_BEGIN
 
 namespace utils::text {
 
+namespace {
+
+template <typename String>
+std::vector<String> SplitImpl(std::string_view str, std::string_view sep, SplitFlags split_flags) {
+    std::vector<String> result;
+
+    std::array<bool, UCHAR_MAX + 1> is_separator{};
+    for (const unsigned char ch : sep) {
+        is_separator[ch] = true;
+    }
+
+    std::size_t token_begin = 0;
+    for (std::size_t pos = 0; pos < str.size(); ++pos) {
+        if (!is_separator[static_cast<unsigned char>(str[pos])]) {
+            continue;
+        }
+        result.emplace_back(str.substr(token_begin, pos - token_begin));
+        if (split_flags == SplitFlags::kCompressAdjacentSeparators) {
+            while (pos + 1 < str.size() && is_separator[static_cast<unsigned char>(str[pos + 1])]) {
+                ++pos;
+            }
+        }
+        token_begin = pos + 1;
+    }
+    result.emplace_back(str.substr(token_begin));
+    return result;
+}
+
+}  // namespace
+
 std::string Trim(std::string_view str) { return std::string(TrimView(str)); }
 
 std::string Trim(std::string&& str) {
-    boost::algorithm::trim(str);
+    str = TrimView(str);
     return std::move(str);
 }
 
-std::string_view TrimView(std::string_view str)
-{
-    // boost::algorithm::trim*() doesn't support std::string_view in some versions :(
-    auto start = std::find_if_not(str.begin(), str.end(), ::isspace);
-    auto end = std::find_if_not(str.rbegin(), str.rend(), ::isspace).base();
-    if (start >= end) {
+std::string_view TrimView(std::string_view str) {
+    const auto start = std::find_if_not(str.begin(), str.end(), IsAsciiSpace);
+    if (start == str.end()) {
         return {};
     }
+    const auto end = std::find_if_not(str.rbegin(), str.rend(), IsAsciiSpace).base();
     return str.substr(start - str.begin(), end - start);
 }
 
 std::vector<std::string> Split(std::string_view str, std::string_view sep, SplitFlags split_flags) {
-    const auto boost_token_compress_mode =
-        split_flags == SplitFlags::kCompressAdjacentSeparators ? boost::token_compress_on : boost::token_compress_off;
-
-    std::vector<std::string> result;
-    // FP, m_Size does not change
-    // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
-    boost::algorithm::split(result, str, boost::algorithm::is_any_of(sep), boost_token_compress_mode);
-    return result;
+    return SplitImpl<std::string>(str, sep, split_flags);
 }
 
 std::vector<std::string_view> SplitIntoStringViewVector(std::string_view str, std::string_view sep) {
-    using string_view_split_iterator = boost::split_iterator<std::string_view::const_iterator>;
-
-    std::vector<std::string_view> result;
-    auto it =
-        boost::make_split_iterator(str, boost::token_finder([&sep](const char c) {
-                                       return sep.find(c) != std::string_view::npos;
-                                   }));
-    for (; it != string_view_split_iterator(); ++it) {
-        result.emplace_back(it->begin(), it->size());
-    }
-    return result;
+    return SplitImpl<std::string_view>(str, sep, SplitFlags::kNone);
 }
 
 std::string Join(const std::vector<std::string>& strs, std::string_view sep) {
-    return boost::algorithm::join(strs, sep);
+    return fmt::format("{}", fmt::join(strs, sep));
 }
 
 std::string Format(double value, int ndigits) {
@@ -92,6 +107,15 @@ std::string RemoveQuotes(std::string_view str) {
 
 bool IsAscii(char ch) noexcept { return static_cast<unsigned char>(ch) <= 127; }
 
+void AsciiToLower(std::string& str) noexcept {
+    UASSERT(IsAscii(str));
+    for (auto& ch : str) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+}
+
 bool IsAsciiSpace(char ch) noexcept {
     switch (ch) {
         case ' ':
@@ -106,9 +130,37 @@ bool IsAsciiSpace(char ch) noexcept {
     return false;
 }
 
-bool IsAscii(std::string_view text) noexcept {
-    return std::ranges::all_of(text, [](auto ch) { return IsAscii(ch); });
+namespace {
+
+std::size_t CountAsciiCodePoints(std::string_view text) noexcept {
+    constexpr std::uint64_t kHighBits = UINT64_C(0x8080808080808080);
+    constexpr auto kWordSize = sizeof(std::uint64_t);
+    auto load_word = [](const char* data) noexcept {
+        std::uint64_t word;
+        std::memcpy(&word, data, sizeof(word));
+        return word;
+    };
+
+    std::size_t offset = 0;
+    while (text.size() - offset >= 2 * kWordSize) {
+        const auto* data = text.data() + offset;
+        if ((load_word(data) | load_word(data + kWordSize)) & kHighBits) {
+            break;
+        }
+        offset += 2 * kWordSize;
+    }
+    if (text.size() - offset >= kWordSize && !(load_word(text.data() + offset) & kHighBits)) {
+        offset += kWordSize;
+    }
+    while (offset < text.size() && IsAscii(text[offset])) {
+        ++offset;
+    }
+    return offset;
 }
+
+}  // namespace
+
+bool IsAscii(std::string_view text) noexcept { return CountAsciiCodePoints(text) == text.size(); }
 
 namespace utf8 {
 
@@ -167,6 +219,16 @@ bool IsValidBytes(std::string_view bytes, const InclusiveRange (&range)[Rows][Co
     }
 
     return false;
+}
+
+template <std::size_t Rows, std::size_t Width>
+std::size_t CountCodePointRun(std::string_view text, const InclusiveRange (&ranges)[Rows][Width]) noexcept {
+    std::size_t count = 0;
+    while (text.size() >= Width && IsValidBytes(text, ranges)) {
+        text.remove_prefix(Width);
+        ++count;
+    }
+    return count;
 }
 
 size_t FindTruncatedEndingCorrectSize(std::string_view str) {
@@ -262,13 +324,29 @@ bool IsValid(std::string_view text) noexcept {
 }
 
 std::size_t GetCodePointsCount(std::string_view text) {
-    const auto size = text.size();
     std::size_t count = 0;
-    for (std::size_t i = 0; i < size; i += CodePointLengthByFirstByte(text[i])) {
-        if (!IsWellFormedCodePoint(text.substr(i))) {
+    while (!text.empty()) {
+        const auto width = CodePointLengthByFirstByte(text.front());
+        std::size_t run = 0;
+        switch (width) {
+            case 1:
+                run = CountAsciiCodePoints(text);
+                break;
+            case 2:
+                run = CountCodePointRun(text, kWellFormed2Bytes);
+                break;
+            case 3:
+                run = CountCodePointRun(text, kWellFormed3Bytes);
+                break;
+            case 4:
+                run = CountCodePointRun(text, kWellFormed4Bytes);
+                break;
+        }
+        if (run == 0) {
             throw std::runtime_error("GetCodePointsCount: text is not in utf-8");
         }
-        count++;
+        text.remove_prefix(run * width);
+        count += run;
     }
     return count;
 }

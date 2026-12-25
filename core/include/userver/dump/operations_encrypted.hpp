@@ -3,7 +3,7 @@
 /// @file userver/dump/operations_encrypted.hpp
 /// @brief Encrypted dump Reader and Writer implementations
 
-#include <userver/utils/boost_filesystem_file_status.hpp>
+#include <filesystem>
 
 #include <userver/dump/factory.hpp>
 #include <userver/dump/operations.hpp>
@@ -19,11 +19,15 @@ using SecretKey = utils::NonLoggable<class SecretKeyTag, std::string>;
 class EncryptedWriter final : public Writer {
 public:
     /// @brief Creates a new dump file and opens it
+    /// @param filename path to the encrypted dump file.
+    /// @param secret_key key used to encrypt the dump.
+    /// @param perms final permissions to set on the dump file.
+    /// @param scope tracing scope used to record write timings.
     /// @throws `Error` on a filesystem error
     EncryptedWriter(
         std::string filename,
         const SecretKey& secret_key,
-        boost::filesystem::perms,
+        std::filesystem::perms perms,
         tracing::ScopeTime& scope
     );
 
@@ -59,7 +63,9 @@ private:
 
 class EncryptedOperationsFactory final : public OperationsFactory {
 public:
-    EncryptedOperationsFactory(SecretKey&& secret_key, boost::filesystem::perms perms);
+    /// @brief Creates a factory that encrypts dumps with the specified key and writes them with the specified
+    /// permissions.
+    EncryptedOperationsFactory(SecretKey&& secret_key, std::filesystem::perms perms);
 
     std::unique_ptr<Reader> CreateReader(std::string full_path) override;
 
@@ -67,7 +73,7 @@ public:
 
 private:
     const SecretKey secret_key_;
-    const boost::filesystem::perms perms_;
+    const std::filesystem::perms perms_;
 };
 
 }  // namespace dump

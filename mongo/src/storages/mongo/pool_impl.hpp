@@ -29,8 +29,6 @@ public:
     dynamic_config::Snapshot GetConfig() const;
     StatsVerbosity GetStatsVerbosity() const;
 
-    virtual const std::string& DefaultDatabaseName() const = 0;
-
     virtual void Ping() = 0;
 
     virtual size_t InUseApprox() const = 0;
@@ -60,6 +58,9 @@ private:
     void OnConfigUpdate(const dynamic_config::Snapshot& config);
 
     const std::string id_;
+    const PoolConfig::PoolSettingsSource pool_settings_source_;
+    const PoolSettings static_pool_settings_;
+    bool dynamic_pool_settings_applied_{false};
     const StatsVerbosity stats_verbosity_;
     dynamic_config::Source config_source_;
     stats::PoolStatistics statistics_;

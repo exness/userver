@@ -3,12 +3,16 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <thread>
 
 #include <userver/engine/async.hpp>
 #include <userver/engine/condition_variable.hpp>
+#include <userver/engine/deadline.hpp>
 #include <userver/engine/exception.hpp>
 #include <userver/engine/run_standalone.hpp>
 #include <userver/engine/single_consumer_event.hpp>
+#include <userver/engine/single_use_event.hpp>
 #include <userver/engine/sleep.hpp>
 #include <userver/engine/task/cancel.hpp>
 #include <userver/engine/task/task.hpp>
@@ -24,6 +28,74 @@ TEST(Task, Ctr) { const engine::Task task; }
 UTEST(Task, Wait) {
     auto task = engine::AsyncNoTracing([] {});
     task.Wait();
+    EXPECT_TRUE(task.IsFinished());
+    EXPECT_EQ(engine::Task::State::kCompleted, task.GetState());
+}
+
+UTEST(Task, BlockingWait) {
+    engine::SingleConsumerEvent started;
+    engine::SingleConsumerEvent allow_finish;
+    engine::SingleConsumerEvent waiter_done;
+    auto task = engine::AsyncNoTracing([&started, &allow_finish] {
+        started.Send();
+        EXPECT_TRUE(allow_finish.WaitForEvent());
+    });
+    EXPECT_TRUE(started.WaitForEvent());
+
+    std::thread waiter{[&task, &waiter_done] {
+        task.BlockingWait();
+        waiter_done.Send();
+    }};
+    // Give the waiter thread a chance to go to sleep. If it does not make it in
+    // time, that is fine — there will be no flake.
+    engine::SleepFor(10ms);
+    allow_finish.Send();
+    EXPECT_TRUE(waiter_done.WaitForEvent());
+    waiter.join();
+
+    EXPECT_TRUE(task.IsFinished());
+    EXPECT_EQ(engine::Task::State::kCompleted, task.GetState());
+}
+
+UTEST(Task, ConcurrentBlockingWaitOnSharedTask) {
+    const auto deadline = engine::Deadline::FromDuration(200ms);
+    do {
+        engine::SingleUseEvent allow_finish;
+        const auto task = utils::TaskBuilder{}.NoTracing().Background().BuildShared([&allow_finish] {
+            allow_finish.WaitNonCancellable();
+        });
+
+        std::array<engine::SingleUseEvent, 2> started;
+        const auto wait = [&task, &started](std::size_t i) {
+            started[i].Send();
+            task.BlockingWait();
+            EXPECT_TRUE(task.IsFinished());
+        };
+        std::thread first{wait, 0};
+        std::thread second{wait, 1};
+        for (auto& event : started) {
+            event.WaitNonCancellable();
+        }
+
+        allow_finish.Send();
+        task.Wait();
+        first.join();
+        second.join();
+    } while (!deadline.IsReached());
+}
+
+UTEST(Task, BlockingWaitAlreadyFinished) {
+    auto task = engine::AsyncNoTracing([] {});
+    task.Wait();
+
+    engine::SingleConsumerEvent waiter_done;
+    std::thread waiter{[&task, &waiter_done] {
+        task.BlockingWait();
+        waiter_done.Send();
+    }};
+    EXPECT_TRUE(waiter_done.WaitForEvent());
+    waiter.join();
+
     EXPECT_TRUE(task.IsFinished());
     EXPECT_EQ(engine::Task::State::kCompleted, task.GetState());
 }

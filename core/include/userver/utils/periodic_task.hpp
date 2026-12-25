@@ -7,7 +7,9 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
+#include <userver/compiler/impl/lifetime.hpp>
 #include <userver/logging/level.hpp>
 #include <userver/utils/assert.hpp>
 #include <userver/utils/fast_pimpl.hpp>
@@ -25,6 +27,8 @@ class TestsuiteTasks;
 }  // namespace testsuite
 
 namespace utils {
+
+class ResourceScopeStorage;
 
 /// @ingroup userver_concurrency
 ///
@@ -209,7 +213,24 @@ public:
     /// Get current settings. Note that they might become stale very quickly.
     Settings GetCurrentSettings() const;
 
+    /// @brief Returns the task name, or "<name not set>" before a name is assigned.
+    /// The returned view remains valid until this object is destroyed.
+    std::string_view GetName() const USERVER_IMPL_LIFETIME_BOUND;
+
 private:
+    friend void StartPeriodicTask(
+        ResourceScopeStorage& scopes,
+        testsuite::TestsuiteTasks& testsuite_tasks,
+        PeriodicTask& periodic_task,
+        std::string name,
+        const Settings& settings,
+        Callback callback
+    );
+
+    void PrepareScopedStart(std::string name, const Settings& settings);
+
+    void StartPrepared(Callback callback);
+
     class Impl;
     constexpr static std::size_t kSize = 448;
     constexpr static std::size_t kAlignment = 16;
@@ -232,6 +253,34 @@ void StartPeriodicTask(
     const PeriodicTask::Settings& settings,
     PeriodicTask::Callback callback,
     testsuite::TestsuiteTasks& testsuite_tasks
+);
+
+/// @brief Registers a high-level business periodic task for scoped execution in production and manual invocation
+/// in testsuite.
+///
+/// In production, registration during construction defers startup until the owner is fully constructed.
+/// Registration on an already-open @ref utils::ResourceScopeStorage starts immediately. Initial settings are applied
+/// synchronously. Changes made through @ref utils::PeriodicTask::SetSettings before scope opening are used at startup.
+/// Without an explicit task processor, the worker uses the task processor on which the scope opens.
+/// Closing the scope cancels and joins the worker. The task and callback dependencies must remain alive until
+/// the scope closes. Register each task only once and do not start it manually while the scope owns it.
+/// See @ref resource_scopes_parameter "where to obtain scopes".
+///
+/// In testsuite mode, opening the scope registers the callback as `periodic/<name>` without starting the worker.
+/// This makes tests deterministic by letting them decide when to run the callback. Use raw
+/// @ref utils::PeriodicTask::Start only for low-level maintenance tasks such as network keepalive or housekeeping.
+///
+/// In testsuite mode, scope cleanup unregisters the task using @ref testsuite::TestsuiteTasks::UnregisterTask.
+/// The registry must outlive the scope. Unregistering does not wait for pending or in-flight invocations;
+/// callers must ensure those have finished before destroying the callback's dependencies.
+/// @throws std::runtime_error At scope opening if the testsuite task name is already registered.
+void StartPeriodicTask(
+    ResourceScopeStorage& scopes,
+    testsuite::TestsuiteTasks& testsuite_tasks,
+    PeriodicTask& periodic_task,
+    std::string name,
+    const PeriodicTask::Settings& settings,
+    PeriodicTask::Callback callback
 );
 
 }  // namespace utils

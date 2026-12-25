@@ -55,6 +55,12 @@ testsuite::RedisControl ParseRedisControl(
     };
 }
 
+testsuite::MysqlControl ParseMysqlControl(const components::ComponentConfig& config) {
+    return testsuite::MysqlControl{
+        .is_tls_enabled = config["testsuite-mysql-is-tls-enabled"].As<bool>(true),
+    };
+}
+
 std::unique_ptr<testsuite::TestsuiteTasks> ParseTestsuiteTasks(const components::ComponentConfig& config) {
     const bool is_enabled = config["testsuite-tasks-enabled"].As<bool>(false);
     return std::make_unique<testsuite::TestsuiteTasks>(is_enabled);
@@ -90,7 +96,9 @@ TestsuiteSupport::TestsuiteSupport(
       dump_control_(ParseDumpControl(config)),
       postgres_control_(ParsePostgresControl(config, GetIncreasedTimeout())),
       redis_control_(ParseRedisControl(config, GetIncreasedTimeout())),
+      mysql_control_(ParseMysqlControl(config)),
       testsuite_tasks_(ParseTestsuiteTasks(config)),
+      http_allowed_urls_extra_(std::make_shared<testsuite::HttpAllowedUrlsExtra>()),
       grpc_control_(ParseGrpcControl(config, GetIncreasedTimeout()))
 {}
 
@@ -108,9 +116,15 @@ const testsuite::PostgresControl& TestsuiteSupport::GetPostgresControl() { retur
 
 const testsuite::RedisControl& TestsuiteSupport::GetRedisControl() { return redis_control_; }
 
+const testsuite::MysqlControl& TestsuiteSupport::GetMysqlControl() { return mysql_control_; }
+
 testsuite::TestsuiteTasks& TestsuiteSupport::GetTestsuiteTasks() { return *testsuite_tasks_; }
 
-testsuite::HttpAllowedUrlsExtra& TestsuiteSupport::GetHttpAllowedUrlsExtra() { return http_allowed_urls_extra_; }
+testsuite::HttpAllowedUrlsExtra& TestsuiteSupport::GetHttpAllowedUrlsExtra() { return *http_allowed_urls_extra_; }
+
+std::shared_ptr<const testsuite::HttpAllowedUrlsExtra> TestsuiteSupport::GetHttpAllowedUrlsExtraPtr() const {
+    return http_allowed_urls_extra_;
+}
 
 testsuite::GrpcControl& TestsuiteSupport::GetGrpcControl() { return grpc_control_; }
 

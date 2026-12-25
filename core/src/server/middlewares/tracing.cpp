@@ -1,6 +1,7 @@
 #include <server/middlewares/tracing.hpp>
 
 #include <server/handlers/http_server_settings.hpp>
+#include <server/http/http_response_impl.hpp>
 #include <server/middlewares/misc.hpp>
 #include <server/request/internal_request_context.hpp>
 
@@ -78,6 +79,7 @@ Tracing::Tracing(const tracing::TracingManagerBase& tracing_manager, const handl
 void Tracing::HandleRequest(http::HttpRequest& request, request::RequestContext& context) const {
     const auto meta_type = misc::CutTrailingSlash(request.GetRequestPath(), handler_.GetConfig().url_trailing_slash);
     auto span = MakeSpan(request, meta_type);
+    http::GetHttpResponseImpl(request).SetTracingContext(span);
     LogYandexHeaders(request);
     FillResponseWithTracingContext(span, request.GetHttpResponse());
 
@@ -117,6 +119,7 @@ tracing::Span Tracing::MakeSpan(const http::HttpRequest& http_request, std::stri
     auto span = std::move(span_builder).Build();
 
     span.SetLocalLogLevel(log_level_);
+    span.SetSpanForcedWriting(handler_.GetConfig().always_log_request_span);
 
     if (handler_path != nullptr) {
         span.AddNonInheritableTag(tracing::kHttpRoute, *handler_path);
@@ -136,7 +139,7 @@ void Tracing::FillResponseWithTracingContext(const tracing::Span& span, http::Ht
 }
 
 Tracing::LoggingSettings Tracing::ParseLoggingSettings(request::RequestContext& context) const {
-    const auto& config_snapshot = context.GetInternalContext().GetConfigSnapshot();
+    const auto& config_snapshot = context.GetInitialDynamicConfig();
 
     return {
         config_snapshot[::dynamic_config::USERVER_LOG_REQUEST],

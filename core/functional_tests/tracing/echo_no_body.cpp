@@ -11,12 +11,18 @@
 #include <userver/engine/future.hpp>
 #include <userver/engine/task/current_task.hpp>
 #include <userver/http/url.hpp>
+#include <userver/logging/level.hpp>
 #include <userver/logging/log.hpp>
 #include <userver/server/handlers/http_handler_base.hpp>
 #include <userver/server/handlers/tests_control.hpp>
+#include <userver/server/http/http_response.hpp>
+#include <userver/server/http/http_status.hpp>
+#include <userver/server/request/task_inherited_data.hpp>
 #include <userver/testsuite/testsuite_support.hpp>
+#include <userver/tracing/span.hpp>
 #include <userver/utils/async.hpp>
 #include <userver/utils/daemon_run.hpp>
+#include <userver/utils/from_string.hpp>
 #include <userver/yaml_config/merge_schemas.hpp>
 
 #include <userver/utest/using_namespace_userver.hpp>
@@ -34,9 +40,14 @@ public:
     std::string HandleRequestThrow(const server::http::HttpRequest& request, server::request::RequestContext&)
         const override {
         LOG_INFO() << "echo-no-body handler called";
-        const auto make_request = [this] {
-            auto response =
-                http_client_.CreateRequest().get(echo_url_).retry(2).timeout(std::chrono::seconds{5}).perform();
+        const auto make_request = [this, expected_code = request.GetArg("expected_code")] {
+            auto http_request = http_client_.CreateRequest().get(echo_url_).retry(2).timeout(std::chrono::seconds{5});
+            http_request.SetUrlTemplate("/expected-status-code-test");
+            if (!expected_code.empty()) {
+                http_request.SetExpectedStatusCodes({static_cast<http::StatusCode>(utils::FromString<int>(expected_code)
+                )});
+            }
+            auto response = http_request.perform();
             response->raise_for_status();
         };
 
@@ -56,7 +67,33 @@ public:
         } else {
             make_request();
         }
-        return {};
+
+        auto& span = tracing::Span::CurrentSpan();
+        if (request.GetArg("enable_sampling") == "true") {
+            span.SetSampled(true);
+        }
+        if (request.GetArg("local_log_level") == "warning") {
+            span.SetLocalLogLevel(logging::Level::kWarning);
+        }
+        if (request.GetArg("response_status") == "500") {
+            request.GetHttpResponse().SetStatus(server::http::HttpStatus::kInternalServerError);
+        }
+        if (request.GetArg("expire_deadline") == "true") {
+            server::request::MarkTaskInheritedDeadlineExpired();
+        }
+        return request.GetArg("response_body");
+    }
+
+    std::string GetResponseDataForLogging(
+        const server::http::HttpRequest& request,
+        server::request::RequestContext& context,
+        const std::string& response_data
+    ) const override {
+        // Let sampling tests observe formatter calls even when no span is emitted.
+        if (request.GetArg("track_response_logging") == "true") {
+            LOG_INFO() << "response body formatter called";
+        }
+        return HttpHandlerBase::GetResponseDataForLogging(request, context, response_data);
     }
 
     static yaml_config::Schema GetStaticConfigSchema() {

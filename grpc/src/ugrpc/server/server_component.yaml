@@ -8,11 +8,35 @@ properties:
     unix-socket-path:
         type: string
         description: unix socket absolute path
+    use-callback-api:
+        type: boolean
+        description: Use the gRPC callback/reactor API for server RPCs instead of completion queues.
+        default: false
+    event-engine:
+        type: object
+        description: settings of the userver EventEngine of this server
+        additionalProperties: false
+        properties:
+            enabled:
+                type: boolean
+                description: |
+                    Run the socket I/O and timers of this server on a userver task processor
+                    (userver EventEngine) instead of gRPC's own threads. Enabling it changes
+                    gRPC settings for the whole process, including other gRPC servers and
+                    clients. Requires use-callback-api. Not available in CMake builds yet.
+                default: false
+            task-processor:
+                type: string
+                description: |
+                    Task processor for the userver EventEngine. Has no effect unless
+                    the engine is enabled.
+                defaultDescription: components_manager.default_task_processor
     completion-queue-count:
         type: integer
         description: |
-            completion queue count to create. Should be ~2 times less than worker
-            threads for best RPS.
+            Number of server completion queues. With use-callback-api enabled,
+            these queues are created only when no services are registered;
+            client queues are configured through grpc-client-common.completion-queue-count.
         default: 2
         minimum: 1
     channel-args:
@@ -61,3 +85,11 @@ properties:
             task-processor:
                 type: string
                 description: the task processor to use for responses
+            always-log-call-spans:
+                type: boolean
+                description: default value of always-log-call-spans for gRPC service components
+                default: false
+            use-protobuf-arena:
+                type: boolean
+                description: Allocate typed requests and proto-struct responses on protobuf arenas.
+                default: false

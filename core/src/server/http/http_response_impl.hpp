@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 #include <userver/concurrent/queue.hpp>
 #include <userver/engine/deadline.hpp>
 #include <userver/engine/single_consumer_event.hpp>
+#include <userver/tracing/span_log_context.hpp>
 
 #include <server/http/http_response_storage.hpp>
 
@@ -59,6 +61,9 @@ public:
 
     void SetSendFailed();
 
+    void SetTracingContext(const tracing::Span& span);
+    const tracing::SpanLogContext& GetTracingContext() const noexcept USERVER_IMPL_LIFETIME_BOUND;
+
     impl::ChunkStorage ExtractData();
 
     [[nodiscard]] impl::HeadersEndEvent FinishedSendingHeadersEvent() noexcept USERVER_IMPL_LIFETIME_BOUND {
@@ -96,12 +101,21 @@ public:
 
     void SetHeadRequest(bool is_head_request) noexcept { is_head_request_ = is_head_request; }
 
+    void SetIsFinal(bool is_final) noexcept { is_final_ = is_final; }
+
+    void AllowSetResponseRatelimitedBy(bool allow) noexcept { allow_set_response_ratelimited_by_ = allow; }
+
+    void SetHttpMajor(std::uint8_t http_major) noexcept { http_major_ = http_major; }
+
+    void SetHttpMinor(std::uint8_t http_minor) noexcept { http_minor_ = http_minor; }
+
 private:
     std::size_t SetBodyStreamed(engine::io::RwBase& socket, USERVER_NAMESPACE::http::headers::HeadersString& header);
 
     std::size_t SetBodyNotStreamed(engine::io::RwBase& socket, USERVER_NAMESPACE::http::headers::HeadersString& header);
 
     std::optional<std::int32_t> stream_id_;
+    tracing::SpanLogContext tracing_context_;
     std::optional<impl::Http2StreamEventProducer> producer_{};
 
     std::optional<concurrent::StringStreamQueue::Consumer> body_stream_;

@@ -2,14 +2,16 @@
 
 #include <fmt/format.h>
 #include <grpc/support/time.h>
+#include <grpcpp/client_context.h>
 
 #include <userver/utils/expected.hpp>
 
 #include <userver/ugrpc/client/completion_status.hpp>
 #include <userver/ugrpc/client/exceptions.hpp>
 #include <userver/ugrpc/client/impl/middleware_pipeline.hpp>
-#include <userver/ugrpc/client/impl/tracing.hpp>
 #include <userver/ugrpc/time_utils.hpp>
+
+#include <ugrpc/client/impl/tracing.hpp>
 
 USERVER_NAMESPACE_BEGIN
 

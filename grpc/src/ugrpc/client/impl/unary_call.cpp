@@ -1,10 +1,19 @@
 #include <userver/ugrpc/client/impl/unary_call.hpp>
 
-#include <userver/ugrpc/client/impl/tracing.hpp>
+#include <fmt/compile.h>
+#include <fmt/format.h>
+
+#include <userver/ugrpc/client/exceptions.hpp>
+
+#include <ugrpc/client/impl/tracing.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
 namespace ugrpc::client::impl {
+
+std::string MakeAttemptScopeName(int attempt, std::string_view stage) {
+    return fmt::format(FMT_COMPILE("attempt.{}.{}"), attempt, stage);
+}
 
 void AccountStatistics(ugrpc::impl::RpcStatisticsScope& stats, CompletionStatus completion_status) noexcept {
     if (completion_status.has_value()) {
@@ -49,6 +58,11 @@ void SetStatusForSpan(tracing::Span& span, CompletionStatus completion_status) n
                 break;
         }
     }
+}
+
+[[noreturn]] void ThrowSerializationError(tracing::Span& span, std::string_view call_name, std::string_view reason) {
+    impl::SetErrorForSpan(span, reason);
+    throw RpcSerializationError{call_name, reason};
 }
 
 [[noreturn]] void ThrowSpecialCaseCompletionError(

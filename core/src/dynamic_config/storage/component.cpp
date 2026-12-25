@@ -2,11 +2,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <string>
 
 #include <fmt/format.h>
-
-#include <boost/filesystem/operations.hpp>
 
 #include <userver/alerts/source.hpp>
 #include <userver/compiler/demangle.hpp>
@@ -247,9 +246,10 @@ void DynamicConfig::Impl::DoSetConfig(const dynamic_config::DocsMap& value) {
 
 void DynamicConfig::Impl::SetConfig(std::string_view updater, dynamic_config::DocsMap&& value) {
     LOG_DEBUG() << "Setting new dynamic config value from '" << updater << "'";
+    auto value_with_defaults = value;
+    value_with_defaults.MergeMissing(fallback_config_);
+    DoSetConfig(value_with_defaults);
     WriteFsCache(value);
-    value.MergeMissing(fallback_config_);
-    DoSetConfig(value);
 }
 
 ComponentHealth DynamicConfig::Impl::GetComponentHealth() const {
@@ -353,9 +353,9 @@ void DynamicConfig::Impl::WriteFsCache(const dynamic_config::DocsMap& docs_map) 
     const tracing::Span span("dynamic_config_fs_cache_write");
     try {
         const auto contents = formats::json::ToString(docs_map.AsJson());
-        using perms = boost::filesystem::perms;
+        using perms = std::filesystem::perms;
         auto mode = perms::owner_read | perms::owner_write | perms::group_read | perms::others_read;
-        fs::CreateDirectories(fs_task_processor_, boost::filesystem::path(fs_cache_path_).parent_path().string());
+        fs::CreateDirectories(fs_task_processor_, std::filesystem::path(fs_cache_path_).parent_path().string());
         fs::RewriteFileContentsAtomically(fs_task_processor_, fs_cache_path_, contents, mode);
 
         LOG_INFO() << "Successfully wrote dynamic_config to FS cache";
@@ -375,25 +375,14 @@ void DynamicConfig::Impl::UpdateIfHasConfigAndListen(
     std::string_view name,
     concurrent::AsyncEventSource<const dynamic_config::Diff&>::Function&& func
 ) {
-    scopes.Register([this, id, name = std::string(name), func = std::move(func)]() mutable {
+    scopes.Register([this, &scopes, id, name = std::string(name), func = std::move(func)]() mutable {
         const std::lock_guard lock{loaded_mutex_};
         if (is_loaded_) {
-            return cache_.DoUpdateAndListen(id, name, std::move(func));
+            cache_.DoUpdateAndListen(scopes, id, name, std::move(func));
+        } else {
+            GetDiffChannel().AddListener(scopes, id, name, std::move(func));
         }
-        return GetDiffChannel().AddListener(id, name, std::move(func));
     });
-}
-
-DynamicConfig::NoblockSubscriber::NoblockSubscriber(DynamicConfig& config_component) noexcept
-    : config_component_(config_component) {}
-
-void DynamicConfig::NoblockSubscriber::DoUpdateIfHasConfigAndListen(
-    utils::ResourceScopeStorage& scopes,
-    concurrent::FunctionId id,
-    std::string_view name,
-    concurrent::AsyncEventSource<const dynamic_config::Diff&>::Function&& func
-) {
-    config_component_.impl_->UpdateIfHasConfigAndListen(scopes, id, name, std::move(func));
 }
 
 DynamicConfig::DynamicConfig(const ComponentConfig& config, const ComponentContext& context)
@@ -450,5 +439,21 @@ dynamic_config::Source LocateDependency(
 /// [LocateDependency example]
 
 }  // namespace components
+
+namespace dynamic_config {
+
+NoblockSubscriber::NoblockSubscriber(components::DynamicConfig& config_component) noexcept
+    : config_component_(config_component) {}
+
+void NoblockSubscriber::DoUpdateIfHasConfigAndListen(
+    utils::ResourceScopeStorage& scopes,
+    concurrent::FunctionId id,
+    std::string_view name,
+    concurrent::AsyncEventSource<const dynamic_config::Diff&>::Function&& func
+) {
+    config_component_.impl_->UpdateIfHasConfigAndListen(scopes, id, name, std::move(func));
+}
+
+}  // namespace dynamic_config
 
 USERVER_NAMESPACE_END

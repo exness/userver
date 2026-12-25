@@ -81,18 +81,19 @@ std::shared_ptr<http::HttpRequest>& Http2Connection::GetFirstHttp1Request() {
     return http1_request;
 }
 
-std::unique_ptr<engine::io::RwBase> Http2Connection::ExtractSocket() noexcept {
-    return ConnectionBase::ExtractSocket();
-}
-
 void Http2Connection::ListenForRequests() {
     EnsureHttp2();
     UASSERT(!parser_);
     parser_ = MakeParser();
     handler_tasks_.reserve(config_.http2_session_config.max_concurrent_streams + 1);
 
+    // EnsureHttp2 may have already read the preface and the first frames.
+    if (!Reader().IsEmpty() && !TryParseRequests(*parser_)) {
+        return;
+    }
+
     engine::WaitAnyContext wait_any{};
-    wait_any.Append(kSocketId, GetSocket().GetReadableBase());
+    wait_any.Append(kSocketId, Reader());
 
     while (!engine::current_task::ShouldCancel()) {
         StartAllRequestTasks(wait_any);
@@ -111,12 +112,10 @@ void Http2Connection::ListenForRequests() {
 
         switch (GetWakeupKind(*ready_id)) {
             case WakeupKind::kSocketReadable:
-                // `WaitReadable` in `TryParseRequests` doesn't block and just resets the "ready" flag
-                // in the `Socket` read side so that the next `wait_any` usage doesn't return immediately.
                 if (!TryParseRequests(*parser_)) {
                     return;
                 }
-                wait_any.Append(kSocketId, GetSocket().GetReadableBase());
+                wait_any.Append(kSocketId, Reader());
                 break;
             case WakeupKind::kTaskComputedResponse:
                 OnRequestTaskFinished(*ready_id);
@@ -166,10 +165,10 @@ void Http2Connection::SendResponse(http::HttpRequest& request) noexcept {
             http::WriteHttp2ResponseToSocket(response, *parser_);
         } catch (const engine::io::IoSystemError& ex) {
             auto log_level = ex.Code().value() == EPIPE ? logging::Level::kWarning : logging::Level::kError;
-            LOG(log_level) << "I/O error while sending data: " << ex;
+            LOG(log_level) << "I/O error while sending data: " << ex << response.GetTracingContext().GetLogExtra();
             response.SetSendFailed();
         } catch (const std::exception& ex) {
-            LOG_ERROR() << "Error while sending data: " << ex;
+            LOG_ERROR() << "Error while sending data: " << ex << response.GetTracingContext().GetLogExtra();
             response.SetSendFailed();
         }
     } else {
@@ -178,7 +177,12 @@ void Http2Connection::SendResponse(http::HttpRequest& request) noexcept {
     stats_.active_request_count.Subtract(1);
     ++stats_.requests_processed_count;
 
-    request.WriteAccessLogs(request_handler_.LoggerAccess(), request_handler_.LoggerAccessTskv(), GetPeerName());
+    request.WriteAccessLogs(
+        request_handler_.LoggerAccess(),
+        request_handler_.LoggerAccessTskv(),
+        GetPeerName(),
+        request_handler_.GetAccessTskvLogExtraRegistry()
+    );
 }
 
 bool Http2Connection::IsIdle() const noexcept { return handler_tasks_.empty(); }
@@ -213,7 +217,7 @@ void Http2Connection::EnsureHttp2() {
     // 3. HTTP/1.0 with upgrade header.
     auto& reader = Reader();
     while (reader.BufferSize() < kMinLenPrefaceToDetect) {
-        if (!reader.TryRead(GetSocket(), GetFd())) {
+        if (!reader.TryRead(GetFd())) {
             throw std::runtime_error{fmt::format("Failed to read from socket {}. See logs.", GetFd())};
         }
     }
@@ -233,7 +237,7 @@ void Http2Connection::EnsureHttp2() {
         remote_address_
     );
     while (pending_requests_.empty()) {
-        if (reader.IsEmpty() && !reader.TryRead(GetSocket(), GetFd())) {
+        if (reader.IsEmpty() && !reader.TryRead(GetFd())) {
             throw std::runtime_error{fmt::format("Failed to read from socket {}. See logs.", GetFd())};
         }
         if (!request_parser.Parse(reader.PeekAsStringView())) {

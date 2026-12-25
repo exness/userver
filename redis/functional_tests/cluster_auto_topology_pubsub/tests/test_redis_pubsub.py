@@ -1,4 +1,6 @@
 import asyncio
+import time
+import uuid
 
 import pytest
 import pytest_userver.utils.sync as sync
@@ -339,6 +341,11 @@ async def test_cluster_add_shard(service_client, redis_cluster_topology):
     # Add shard
     await redis_cluster_topology.add_shard()
 
+    # The new shard owns three disjoint ranges, but is still a single master/replica pair.
+    node = redis_cluster_topology.added_master
+    assert len(node.get_primary_addresses()) == 4
+    assert len(node.get_replica_addresses()) == 4
+
     for node in redis_cluster_topology.nodes:
         await _test_service_subscription(service_client, node, 'extended_')
 
@@ -356,6 +363,8 @@ async def test_cluster_add_shard(service_client, redis_cluster_topology):
 
     # restore initial config
     await redis_cluster_topology.remove_shard()
+    assert len(redis_cluster_topology.get_masters()) == 3
+    assert len(redis_cluster_topology.get_replicas()) == 3
     await _check_shard_count(service_client, 3)
 
     for node in redis_cluster_topology.nodes:
@@ -374,7 +383,6 @@ async def test_cluster_add_shard(service_client, redis_cluster_topology):
 
 
 # kill first three shards and leave only fourth shard
-@pytest.mark.skip(reason='Too many flaps. TAXICOMMON-10712')
 async def test_cluster_failover_pubsub(service_client, redis_cluster_topology):
     await service_client.delete('/redis-cluster')
 
@@ -388,9 +396,20 @@ async def test_cluster_failover_pubsub(service_client, redis_cluster_topology):
     await redis_cluster_topology.add_shard()
     await _check_shard_count(service_client, 4)
 
+    # All discovery seeds will stop; the publisher must already know the final shard0 mapping.
+    script = f'return "{uuid.uuid4()}"'
+
+    async def publisher_topology_ready():
+        response = await service_client.get('/redis-cluster', params={'load_shard0_script': script})
+        assert response.status == 200, response.content
+        async with redis_cluster_topology.added_master.get_async_client() as client:
+            return (await client.script_exists(response.content))[0]
+
+    await sync.wait(publisher_topology_ready, failure_msg='Publisher shard0 still points to an old master')
+
     # kill all nodes from first three shards
     for node in original_nodes:
-        node.stop()
+        await node.stop()
 
     # should work due to ClusterSintinelImpl (Publish)
     new_nodes = [
@@ -410,7 +429,6 @@ async def test_cluster_failover_pubsub(service_client, redis_cluster_topology):
 
 
 # kill all replicas
-@pytest.mark.skip(reason='Too many flaps. TAXICOMMON-10712')
 async def test_cluster_failover_pubsub2(
     service_client,
     redis_cluster_topology,
@@ -427,7 +445,7 @@ async def test_cluster_failover_pubsub2(
 
     # kill all replicas
     for node in replicas:
-        node.stop()
+        await node.stop()
 
     await _validate_service_publish(service_client, masters)
     await _validate_service_publish(service_client, masters, 3)
@@ -440,3 +458,143 @@ async def test_cluster_failover_pubsub2(
         redis_cluster_topology.get_client(),
         'ssubscription_only_masters_',
     )
+
+
+@pytest.mark.parametrize(('layout', 'mode'), [('legacy', 'cpu'), ('unified', 'net'), ('shared', 'cpu')])
+async def test_load_balancing_modes(service_client, monitor_client, redis_cluster_topology, mode, layout):
+    suffix = mode if layout == 'legacy' else f'{layout}_{mode}'
+    await service_client.delete('/redis-cluster')
+    database = f'redis-cluster-load-{mode}' if layout == 'legacy' else f'redis-cluster-load-{layout}-{mode}'
+
+    async def load_sampled():
+        metrics = await monitor_client.metrics(
+            prefix='redis-pubsub.balancing',
+            labels={'redis_database': database},
+            sliced=True,
+        )
+        expected_nodes = len(redis_cluster_topology.nodes)
+        if (
+            metrics.value_at('nodes.total', default=0) != expected_nodes
+            or metrics.value_at('nodes.valid', default=0) != expected_nodes
+        ):
+            raise sync.NotReady()
+        return metrics
+
+    before = await sync.wait_until(load_sampled)
+    if layout == 'legacy':
+        expected_series = {
+            (name, None)
+            for name in (
+                'active-pools',
+                'sessions-started',
+                'attempts',
+                'completed',
+                'errors',
+                'nodes.total',
+                'nodes.valid',
+                'poll-errors',
+                'load.min',
+                'load.max',
+                'load.average',
+                'load.max-age-seconds',
+            )
+        }
+        expected_series.update(('sessions-stopped', reason) for reason in ('target', 'timeout'))
+        expected_series.update(
+            ('skipped', reason)
+            for reason in ('inactive', 'missing_load', 'low_load', 'no_migration_pair', 'probability')
+        )
+        assert {
+            (name, metric.labels.get('reason')) for name, metrics in before.items() for metric in metrics
+        } == expected_series
+        assert sum(map(len, before.values())) == 19
+    started = time.monotonic()
+    node = redis_cluster_topology.nodes[0].get_client()
+    cluster = redis_cluster_topology.get_client()
+    for subscription_type, client, publish in (
+        ('channel', node, _publish_callback),
+        ('pattern', node, _publish_callback),
+        ('sharded', cluster, _spublish_callback),
+    ):
+        await _validate_pubsub(
+            client,
+            service_client,
+            f'load_{suffix}_{subscription_type}@',
+            f'balanced_{mode}_{subscription_type}_',
+            publish,
+        )
+
+    async def all_nodes_resampled():
+        # Use the request start so time spent fetching metrics cannot make an old sample look new.
+        elapsed = time.monotonic() - started
+        metrics = await load_sampled()
+        if metrics.value_at('load.max-age-seconds') >= elapsed:
+            raise sync.NotReady()
+        return metrics
+
+    await sync.wait_until(all_nodes_resampled)
+
+
+@pytest.mark.parametrize('unified_net_metrics_level', ['basic', 'off'], indirect=True)
+async def test_sharded_subscription_moves_from_loaded_node(
+    service_client, monitor_client, redis_cluster_topology, unified_net_metrics_level
+):
+    await service_client.delete('/redis-cluster')
+    channel = 'load_unified_net_sharded@0'
+    slot = redis.crc.key_slot(channel.encode())
+    slots = await redis_cluster_topology.nodes[0].get_async_client().cluster('SLOTS')
+    shard_nodes = next(nodes for first, last, *nodes in slots if first <= slot <= last)
+    clients = {node.port: node.get_async_client() for node in redis_cluster_topology.nodes}
+    master, replica = [clients[node[1]] for node in shard_nodes]
+
+    async def subscriber_count(client):
+        _, count = await client.execute_command('PUBSUB', 'SHARDNUMSUB', channel)
+        return count
+
+    async def initial_subscription():
+        counts = await asyncio.gather(subscriber_count(master), subscriber_count(replica))
+        if counts == [1, 0]:
+            return master, replica
+        if counts == [0, 1]:
+            return replica, master
+        raise sync.NotReady()
+
+    async def balancing_metrics():
+        return await monitor_client.metrics(
+            prefix='redis-pubsub.balancing', labels={'redis_database': 'redis-cluster-load-unified-net'}, sliced=True
+        )
+
+    before = await balancing_metrics()
+    if unified_net_metrics_level == 'basic':
+        assert set(before) == {'completed'}
+    else:
+        assert not before
+    source, target = await sync.wait_until(initial_subscription)
+    payload = b'x' * (512 * 1024)
+
+    async def subscription_moved():
+        # ECHO raises the outgoing traffic measured by INFO STATS on this node.
+        await source.echo(payload)
+        source_stats, target_stats = await asyncio.gather(source.info('stats'), target.info('stats'))
+        if source_stats['instantaneous_output_kbps'] <= target_stats['instantaneous_output_kbps']:
+            raise sync.NotReady()
+        counts = await asyncio.gather(subscriber_count(source), subscriber_count(target))
+        if counts != [0, 1]:
+            raise sync.NotReady()
+
+    await sync.wait_until(subscription_moved, relax_period_seconds=0.02)
+    redis_cluster_topology.get_client().spublish(channel, 'after-load-migration')
+
+    async def message_delivered():
+        response = await service_client.get('/redis-cluster', params={'read': channel})
+        assert response.status == 200
+        if 'after-load-migration' not in response.json()['data']:
+            raise sync.NotReady()
+
+    await sync.wait_until(message_delivered)
+    after = await balancing_metrics()
+    if unified_net_metrics_level == 'basic':
+        assert set(after) == {'completed'}
+        assert after.value_at('completed') > before.value_at('completed')
+    else:
+        assert not after

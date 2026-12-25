@@ -1,5 +1,8 @@
 #include "allof.hpp"
 
+#include <string_view>
+#include <unordered_set>
+
 #include <userver/chaotic/type_bundle_cpp.hpp>
 
 #include "allof_parsers.ipp"
@@ -7,6 +10,41 @@
 #include "allof_sax_parsers.hpp"
 
 namespace ns {
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<AllOf::Foo__P0>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    return true;
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<AllOf::Foo__P1>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    return true;
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<AllOf>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__AllOf_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
+}
 
 AllOf FromJsonString(
     std::string_view json,
@@ -174,10 +212,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = value.extra;
     if (value.foo) {
-        vb["foo"] =
-            USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-                *value.foo
-            };
+        vb["foo"] = *value.foo;
     }
 
     return vb.ExtractValue();
@@ -190,10 +225,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = value.extra;
     if (value.bar) {
-        vb["bar"] =
-            USERVER_NAMESPACE::chaotic::Primitive<int>{
-                *value.bar
-            };
+        vb["bar"] = *value.bar;
     }
 
     return vb.ExtractValue();
@@ -224,10 +256,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.foo) {
-        vb["foo"] =
-            USERVER_NAMESPACE::chaotic::Primitive<::ns::AllOf::Foo>{
-                *value.foo
-            };
+        vb["foo"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::AllOf::Foo>{ *value.foo };
     }
 
     return vb.ExtractValue();
@@ -244,13 +273,18 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
+            std::unordered_set<std::string_view> emitted_fields;
     if (value.foo && hide_field_name != "foo") {
+            emitted_fields.insert("foo");
         sw.Key("foo");
         WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string>{
             *value.foo
         }, sw);
     }
     for (const auto& [field_key, field_value]: USERVER_NAMESPACE::formats::common::Items(value.extra)) {
+        if (emitted_fields.contains(field_key)) {
+            continue;
+        }
         sw.Key(field_key);
         WriteToStream(field_value, sw);
     }
@@ -267,13 +301,18 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
+            std::unordered_set<std::string_view> emitted_fields;
     if (value.bar && hide_field_name != "bar") {
+            emitted_fields.insert("bar");
         sw.Key("bar");
         WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<int>{
             *value.bar
         }, sw);
     }
     for (const auto& [field_key, field_value]: USERVER_NAMESPACE::formats::common::Items(value.extra)) {
+        if (emitted_fields.contains(field_key)) {
+            continue;
+        }
         sw.Key(field_key);
         WriteToStream(field_value, sw);
     }
@@ -290,28 +329,12 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
-        USERVER_NAMESPACE::formats::json::ValueBuilder vb = USERVER_NAMESPACE::formats::common::Type::kObject;
-
-    if (value.foo && hide_field_name != "foo") {
-        sw.Key("foo");
-        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-            *value.foo
-        }, sw);
-    }
-                    USERVER_NAMESPACE::formats::common::Merge(vb, static_cast<const ::ns::AllOf::Foo__P0&>(value).extra);
-
-    if (value.bar && hide_field_name != "bar") {
-        sw.Key("bar");
-        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<int>{
-            *value.bar
-        }, sw);
-    }
-                    USERVER_NAMESPACE::formats::common::Merge(vb, static_cast<const ::ns::AllOf::Foo__P1&>(value).extra);
-
-            auto additional_properties = vb.ExtractValue();
-            for (const auto& [name, item]: USERVER_NAMESPACE::formats::common::Items(additional_properties)) {
-                sw.Key(name);
-                WriteToStream(item, sw);
+            const auto serialized = USERVER_NAMESPACE::formats::json::ValueBuilder{value}.ExtractValue();
+            for (const auto& [name, item]: USERVER_NAMESPACE::formats::common::Items(serialized)) {
+                if (name != hide_field_name) {
+                    sw.Key(name);
+                    WriteToStream(item, sw);
+                }
             }
 }
 

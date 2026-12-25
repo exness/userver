@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -55,8 +56,38 @@ struct PubsubShardStatistics {
     }
 };
 
+struct SubscriptionLoadStatistics {
+    std::uint64_t nodes{0};
+    std::uint64_t valid_nodes{0};
+    std::uint64_t errors{0};
+    double min_load{0};
+    double max_load{0};
+    double average_load{0};
+    double max_age_seconds{0};
+};
+
+struct SubscriptionBalancePlan;
+
+struct SubscriptionBalancingStatistics {
+    std::uint64_t active_pools{0};
+    std::uint64_t sessions_started{0};
+    std::uint64_t target_stops{0};
+    std::uint64_t timeout_stops{0};
+    std::uint64_t inactive{0};
+    std::uint64_t attempts{0};
+    std::uint64_t completed{0};
+    std::uint64_t errors{0};
+    std::uint64_t missing_load{0};
+    std::uint64_t low_load{0};
+    std::uint64_t no_migration_pair{0};
+    std::uint64_t probability_skips{0};
+
+    void AccountPlan(const SubscriptionBalancePlan& plan);
+};
+
 struct RawPubsubClusterStatistics {
     std::vector<PubsubShardStatistics> by_shard;
+    std::optional<SubscriptionBalancingStatistics> balancing;
 };
 
 struct PubsubClusterStatistics {
@@ -65,6 +96,9 @@ struct PubsubClusterStatistics {
           per_channel_stats_enabled(per_channel_stats_enabled)
     {}
 
+    std::optional<std::uint64_t> completed_load_migrations;
+    std::optional<SubscriptionBalancingStatistics> balancing_details;
+    std::optional<SubscriptionLoadStatistics> load;
     const PubsubMetricsSettings& settings;
     const bool per_channel_stats_enabled;
     std::unordered_map<std::string, PubsubShardStatistics> by_shard;

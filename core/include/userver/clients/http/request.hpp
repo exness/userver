@@ -3,21 +3,31 @@
 /// @file userver/clients/http/request.hpp
 /// @brief @copybrief clients::http::Request
 
+#include <chrono>
+#include <initializer_list>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <userver/clients/dns/resolver_fwd.hpp>
+#include <userver/clients/http/cancellation_policy.hpp>
 #include <userver/clients/http/error.hpp>
+#include <userver/clients/http/expected_status_codes.hpp>
 #include <userver/clients/http/response.hpp>
 #include <userver/clients/http/response_future.hpp>
-#include <userver/concurrent/queue.hpp>
+#include <userver/concurrent/queue_fwd.hpp>
 #include <userver/crypto/certificate.hpp>
 #include <userver/crypto/private_key.hpp>
 #include <userver/http/http_version.hpp>
 #include <userver/utils/impl/internal_tag_fwd.hpp>
 #include <userver/utils/impl/source_location.hpp>
 #include <userver/utils/not_null.hpp>
+#include <userver/utils/str_icase.hpp>
+#include <userver/utils/zstring_view.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -45,6 +55,7 @@ class MiddlewareBase;
 
 namespace impl {
 class EasyWrapper;
+class RequestBackend;
 }  // namespace impl
 
 /// @brief HTTP request method
@@ -90,6 +101,11 @@ class Request final {
 public:
     /// Request cookies container type
     using Cookies = std::unordered_map<std::string, std::string, utils::StrCaseHash>;
+
+    /// @brief Constructs a request using an alternative HTTP backend.
+    /// @pre backend is not null. Copies of this request share the backend.
+    /// @see clients::http::impl::RequestBackend for operations and lifetime requirements.
+    explicit Request(std::shared_ptr<impl::RequestBackend> backend);
 
     /// @cond
     // For internal use only.
@@ -189,7 +205,10 @@ public:
     /// @overload
     Request form(Form&& form) &&;
 
-    /// Set headers for request
+    /// Set headers for the request.
+    ///
+    /// @throws clients::http::BadArgumentException if a header name or value contains CR, LF or NUL.
+    /// In that case, all request headers keep their previous values.
     Request& headers(const Headers& headers) &;
     /// @overload
     Request headers(const Headers& headers) &&;
@@ -213,7 +232,10 @@ public:
         utils::zstring_view password
     ) &&;
 
-    /// Set proxy headers for request
+    /// Set proxy headers for the request.
+    ///
+    /// @throws clients::http::BadArgumentException if a header name or value contains CR, LF or NUL.
+    /// In that case, all proxy headers keep their previous values.
     Request& proxy_headers(const Headers& headers) &;
     /// @overload
     Request proxy_headers(const Headers& headers) &&;
@@ -223,6 +245,8 @@ public:
     Request proxy_headers(const std::initializer_list<std::pair<utils::zstring_view, utils::zstring_view>>& headers) &&;
 
     /// Sets the User-Agent header
+    ///
+    /// @throws clients::http::BadArgumentException if the value contains CR, LF or NUL
     Request& user_agent(utils::zstring_view value) &;
     /// @overload
     Request user_agent(utils::zstring_view value) &&;
@@ -241,16 +265,18 @@ public:
     Request proxy_auth_type(ProxyAuthType value) &&;
 
     /// Cookies for request as HashDos-safe map
+    ///
+    /// @throws clients::http::BadArgumentException if a cookie name or value contains CR, LF or NUL
     Request& cookies(const Cookies& cookies) &;
-    /// Cookies for request as HashDos-safe map
+    /// @overload
     Request cookies(const Cookies& cookies) &&;
 
-    /// Cookies for request as map
+    /// @overload
     Request& cookies(const std::unordered_map<std::string, std::string>& cookies) &;
-    /// Cookies for request as map
+    /// @overload
     Request cookies(const std::unordered_map<std::string, std::string>& cookies) &&;
 
-    /// Follow redirects or not. Default: follow
+    /// Follow redirects or not. Default: follow. Only redirects to `http://` and `https://` URLs are followed.
     Request& follow_redirects(bool follow = true) &;
     /// @overload
     Request follow_redirects(bool follow = true) &&;
@@ -351,10 +377,22 @@ public:
     Request SetIncompleteTlsConnectionCloseExpected(bool expect) &&;
 
     /// Override log URL. Useful for "there's a secret in the query".
+    /// The default backend includes the configured log URL in header validation errors.
+    /// Without a configured log URL, or with an alternative backend, these errors omit the request URL.
     /// @warning The query might be logged by other intermediate HTTP agents (nginx, L7 balancer, etc.).
     Request& SetLoggedUrl(std::string url) &;
     /// @overload
     Request SetLoggedUrl(std::string url) &&;
+
+    /// @brief Replace the explicitly expected HTTP response codes for this request.
+    /// Expected responses omit the span error tag, return false from Response::IsError(),
+    /// and are accounted as successful completed responses by the retry-budget middleware.
+    /// An empty set clears the previous setting. Transport errors and timeouts remain errors.
+    /// HTTP status, raise_for_status(), generated exceptions and the retry-selection policy are unchanged.
+    /// @see @ref scripts/docs/en/userver/chaotic_clients.md for generated-client defaults and overrides.
+    Request& SetExpectedStatusCodes(ExpectedStatusCodes status_codes) &;
+    /// @overload
+    Request SetExpectedStatusCodes(ExpectedStatusCodes status_codes) &&;
 
     /// Set URL template (low-cardinality) for tracing, i.e. `/v1/user/{user_id}`
     /// @see https://opentelemetry.io/docs/specs/semconv/registry/attributes/url/
@@ -448,8 +486,20 @@ public:
     /// Returns HTTP body of a request, leaving it empty
     std::string ExtractData();
 
+    /// @brief Allow or reject embedded username/password in request and redirect
+    /// URLs, such as `https://user:password@localhost`. Rejected by default.
+    ///
+    /// Explicit HTTP authentication via @ref Request::http_auth_type and
+    /// credentials in proxy URLs are unaffected.
+    /// Disabling userinfo validates the current request URL and throws
+    /// @ref BadArgumentException if it contains userinfo. Setting a rejected
+    /// request URL throws @ref BadArgumentException; following a rejected
+    /// redirect throws @ref AuthFailedException.
+    void SetUrlUserinfoAllowed(bool allowed);
+
 private:
     std::shared_ptr<RequestState> pimpl_;
+    std::shared_ptr<impl::RequestBackend> alternative_;
 };
 
 }  // namespace clients::http

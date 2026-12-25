@@ -17,7 +17,7 @@ namespace crypto {
 
 class SslCtx::Impl {
 public:
-    static std::unique_ptr<Impl> MakeSslCtx();
+    static std::unique_ptr<Impl> MakeSslCtx(DefaultCertAuthorities default_cas = DefaultCertAuthorities::kLoad);
 
     explicit Impl(SSL_CTX* ctx)
         : ctx_{ctx}
@@ -35,7 +35,7 @@ private:
     SSL_CTX* ctx_;
 };
 
-std::unique_ptr<SslCtx::Impl> SslCtx::Impl::MakeSslCtx() {
+std::unique_ptr<SslCtx::Impl> SslCtx::Impl::MakeSslCtx(DefaultCertAuthorities default_cas) {
     crypto::Openssl::Init();
 
     SSL_CTX* ssl_ctx = SSL_CTX_new(SSLv23_method());
@@ -48,16 +48,19 @@ std::unique_ptr<SslCtx::Impl> SslCtx::Impl::MakeSslCtx() {
     }
 #endif
 
-    constexpr auto options =
-        SSL_OP_ALL | SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_COMPRESSION
+    constexpr auto kSslOpNoRenegotiation =
 #if OPENSSL_VERSION_NUMBER >= 0x010100000L
-        | SSL_OP_NO_RENEGOTIATION
+        SSL_OP_NO_RENEGOTIATION;
+#else
+        0;
 #endif
-        ;
+
+    constexpr auto
+        options = SSL_OP_ALL | SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_COMPRESSION | kSslOpNoRenegotiation;
     SSL_CTX_set_options(ssl_ctx, options);
     SSL_CTX_set_mode(ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
     SSL_CTX_clear_mode(ssl_ctx, SSL_MODE_AUTO_RETRY);
-    if (1 != SSL_CTX_set_default_verify_paths(ssl_ctx)) {
+    if (default_cas == DefaultCertAuthorities::kLoad && 1 != SSL_CTX_set_default_verify_paths(ssl_ctx)) {
         LOG_LIMITED_WARNING() << crypto::FormatSslError("Failed create an SSL context: SSL_CTX_set_default_verify_paths"
         );
     }
@@ -150,6 +153,8 @@ void SslCtx::EnableVerifyClientCertificate() {
     SSL_CTX_set_verify(impl_->Get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
 }
 
+void SslCtx::EnableVerifyServerCertificate() { SSL_CTX_set_verify(impl_->Get(), SSL_VERIFY_PEER, nullptr); }
+
 void SslCtx::SetServerName(std::string_view server_name) {
     if (server_name.empty()) {
         return;
@@ -170,8 +175,6 @@ void SslCtx::SetServerName(std::string_view server_name) {
             throw CryptoException(crypto::FormatSslError("X509_VERIFY_PARAM_set1_host failed"));
         }
     }
-
-    SSL_CTX_set_verify(impl_->Get(), SSL_VERIFY_PEER, nullptr);
 }
 
 void SslCtx::SetCertificate(const crypto::Certificate& cert) {
@@ -219,9 +222,12 @@ void SslCtx::SetPrivateKey(const crypto::PrivateKey& key) {
     }
 }
 
-SslCtx SslCtx::CreateClientTlsContext(std::string_view server_name) {
-    SslCtx ssl_ctx(Impl::MakeSslCtx());
+SslCtx SslCtx::CreateClientTlsContext(std::string_view server_name, DefaultCertAuthorities default_cas) {
+    SslCtx ssl_ctx(Impl::MakeSslCtx(default_cas));
     ssl_ctx.SetServerName(server_name);
+    if (!server_name.empty()) {
+        ssl_ctx.EnableVerifyServerCertificate();
+    }
     return ssl_ctx;
 }
 
@@ -229,14 +235,19 @@ SslCtx SslCtx::CreateClientTlsContext(
     std::string_view server_name,
     const crypto::Certificate& cert,
     const crypto::PrivateKey& key,
-    const std::vector<crypto::Certificate>& extra_cert_authorities
+    const std::vector<crypto::Certificate>& extra_cert_authorities,
+    DefaultCertAuthorities default_cas
 ) {
-    SslCtx ssl_ctx(Impl::MakeSslCtx());
+    SslCtx ssl_ctx(Impl::MakeSslCtx(default_cas));
 
     ssl_ctx.SetServerName(server_name);
 
     if (!extra_cert_authorities.empty()) {
         ssl_ctx.AddCertAuthorities(extra_cert_authorities);
+    }
+
+    if (!server_name.empty() || !extra_cert_authorities.empty()) {
+        ssl_ctx.EnableVerifyServerCertificate();
     }
 
     ssl_ctx.SetCertificate(cert);

@@ -80,6 +80,22 @@ def test_indirect():
     })
 
 
+def test_extract_definition_names_ignores_array_default(tmp_path):
+    definition = tmp_path / 'variable.yaml'
+    definition.write_text(
+        json.dumps({
+            'schema': {
+                'type': 'array',
+                'items': {'$ref': 'records.yaml#/Record'},
+                'default': [{'$ref': 'instance data'}],
+            },
+        })
+    )
+
+    compiler = dynamic_config.CompilerBase(strict_parsing_default=False)
+    assert compiler.extract_definition_names(str(definition)) == ['records.yaml']
+
+
 def test_strong_typedef_dependencies():
     try:
         parse_variable_content({
@@ -166,3 +182,5 @@ def test_schema_hash_is_exposed_via_function(tmp_path):
     assert 'bool_flag::GetSchemaHash(),' in source
     assert source.count('GetSchemaHash') == 2
     assert 'kSchemaHash' not in source
+    assert '#include "dynamic_config/variables/BOOL_FLAG.types_parsers.ipp"' in source
+    assert not (output / 'src/dynamic_config/variables/BOOL_FLAG.types.cpp').exists()

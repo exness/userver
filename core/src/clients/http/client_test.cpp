@@ -1,19 +1,28 @@
 #include <userver/clients/http/client.hpp>
 
+#include <chrono>
+#include <memory>
+#include <optional>
 #include <set>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <fmt/format.h>
 #include <gmock/gmock.h>
 
-#include <boost/algorithm/string/split.hpp>
-#include <boost/algorithm/string/trim.hpp>
-
 #include <clients/http/client_utils_test.hpp>
 #include <clients/http/testsuite.hpp>
 #include <engine/task/task_processor.hpp>
+#include <userver/baggage/baggage.hpp>
 #include <userver/clients/dns/resolver.hpp>
 #include <userver/clients/http/client_core.hpp>
 #include <userver/clients/http/connect_to.hpp>
+#include <userver/clients/http/error.hpp>
+#include <userver/clients/http/impl/middleware_request_backend.hpp>
+#include <userver/clients/http/impl/middlewares_pipeline.hpp>
+#include <userver/clients/http/middlewares/base.hpp>
+#include <userver/clients/http/request.hpp>
 #include <userver/clients/http/streamed_response.hpp>
 #include <userver/concurrent/queue.hpp>
 #include <userver/crypto/certificate.hpp>
@@ -27,13 +36,18 @@
 #include <userver/http/common_headers.hpp>
 #include <userver/http/http_version.hpp>
 #include <userver/logging/log.hpp>
+#include <userver/testsuite/http_allowed_urls_extra.hpp>
 #include <userver/tracing/tracing.hpp>
 #include <userver/utils/async.hpp>
+#include <userver/utils/not_null.hpp>
 #include <userver/utils/userver_info.hpp>
+#include <userver/utils/zstring_view.hpp>
 
 #include <userver/utest/http_client.hpp>
+#include <userver/utest/log_capture_fixture.hpp>
 #include <userver/utest/simple_server.hpp>
 #include <userver/utest/utest.hpp>
+#include <userver/utils/text_light.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -46,6 +60,22 @@ constexpr auto kTimeout = utest::kMaxTestWaitTime;
 // process the request (test may very rarely pass as a false positive).
 constexpr auto kSmallTimeout = std::chrono::milliseconds{50};
 
+class RequestTimingMiddleware final : public clients::http::MiddlewareBase {
+public:
+    void HookOnRequestFinished(const clients::http::MiddlewareRequest& request, const tracing::Span& span)
+        noexcept override {
+        ++finished_count;
+        elapsed = std::chrono::steady_clock::now() - span.GetStartSteadyTime();
+        method = request.GetMethod();
+        saw_timeout_template = request.GetUrlTemplate() == "/timeout";
+    }
+
+    unsigned finished_count{0};
+    std::chrono::steady_clock::duration elapsed{};
+    clients::http::HttpMethod method{clients::http::HttpMethod::kGet};
+    bool saw_timeout_template{false};
+};
+
 constexpr char kTestData[] = "Test Data";
 constexpr unsigned kRepetitions = 200;
 constexpr unsigned kFewRepetitions = 8;
@@ -54,6 +84,7 @@ constexpr std::string_view kTestHeader = "X-Test-Header";
 constexpr std::string_view kTestHeaderMixedCase = "x-TEST-headeR";
 
 constexpr char kTestUserAgent[] = "correct/2.0 (user agent) taxi_userver/000f";
+constexpr char kPrivateUrlMarker[] = "private-marker";
 
 // Certificate for testing was generated via the following command:
 //   `openssl req -x509 -sha256 -nodes -newkey rsa:1024 -keyout priv.key -out
@@ -329,9 +360,8 @@ std::string TryGetHeader(const HttpRequest& request, std::string_view header) {
     auto values_begin_pos = request.find(':', first_pos + header.length()) + 1;
     auto values_end_pos = request.find('\r', values_begin_pos);
 
-    std::string header_value(request.data() + values_begin_pos, values_end_pos - values_begin_pos);
-    boost::trim(header_value);
-    return header_value;
+    const auto header_value = std::string_view{request}.substr(values_begin_pos, values_end_pos - values_begin_pos);
+    return utils::text::Trim(header_value);
 }
 
 std::string AssertHeader(const HttpRequest& request, std::string_view header) {
@@ -428,13 +458,10 @@ struct CheckCookie {
             return kOkResponse;
         }
 
-        auto value = request.substr(value_start, value_end - value_start);
-        std::vector<std::string> received_cookies;
-        boost::split(received_cookies, value, [](char c) { return c == ';'; });
-
+        const auto value = std::string_view{request}.substr(value_start, value_end - value_start);
         auto unseen_cookies = expected_cookies;
-        for (auto cookie : received_cookies) {
-            boost::trim(cookie);
+        for (const auto cookie_value : utils::text::SplitIntoStringViewVector(value, ";")) {
+            const auto cookie = utils::text::Trim(cookie_value);
             EXPECT_TRUE(unseen_cookies.erase(cookie)) << "Unexpected cookie '" << cookie << "' in request: " << request;
         }
         EXPECT_TRUE(unseen_cookies.empty()) << "Not all cookies received";
@@ -603,7 +630,47 @@ std::string DifferentUrlsRetry(
 
 }  // namespace sample2
 
+class MockMiddlewareRequestBackend final : public clients::http::impl::MiddlewareRequestBackend {
+public:
+    MOCK_METHOD(void, SetHeader, (std::string_view, std::string_view), (override));
+    MOCK_METHOD(void, AddQueryParams, (std::string_view), (override));
+    MOCK_METHOD(void, SetTimeout, (std::chrono::milliseconds), (override));
+    MOCK_METHOD(void, SetProxy, (utils::zstring_view), (override));
+    MOCK_METHOD(bool, IsProxySet, (), (const, override));
+    MOCK_METHOD(const std::string&, GetOriginalUrl, (), (const, override));
+    MOCK_METHOD(clients::http::HttpMethod, GetMethod, (), (const, noexcept, override));
+    MOCK_METHOD(std::optional<std::string_view>, GetUrlTemplate, (), (const, noexcept, override));
+};
+
 }  // namespace
+
+TEST(HttpClient, MiddlewareEditsAlternativeRequest) {
+    struct Middleware final : clients::http::MiddlewareBase {
+        void HookPerformRequest(clients::http::MiddlewareRequest& request) override {
+            request.SetHeader("X-Url", request.GetOriginalUrl());
+            EXPECT_FALSE(request.IsProxySet());
+            request.SetProxy("http://proxy");
+            EXPECT_EQ(request.GetMethod(), clients::http::HttpMethod::kGet);
+            EXPECT_EQ(request.GetUrlTemplate(), "/items/{id}");
+            request.AddQueryParams("page=2");
+            request.SetTimeout(std::chrono::seconds{3});
+        }
+    } middleware;
+
+    const std::string url{"http://host/items/1"};
+    MockMiddlewareRequestBackend backend;
+    EXPECT_CALL(backend, GetOriginalUrl()).WillOnce(testing::ReturnRef(url));
+    EXPECT_CALL(backend, SetHeader("X-Url", url));
+    EXPECT_CALL(backend, IsProxySet()).WillOnce(testing::Return(false));
+    EXPECT_CALL(backend, SetProxy(utils::zstring_view{"http://proxy"}));
+    EXPECT_CALL(backend, GetMethod()).WillOnce(testing::Return(clients::http::HttpMethod::kGet));
+    EXPECT_CALL(backend, GetUrlTemplate()).WillOnce(testing::Return("/items/{id}"));
+    EXPECT_CALL(backend, AddQueryParams("page=2"));
+    EXPECT_CALL(backend, SetTimeout(std::chrono::milliseconds{3000}));
+
+    const std::vector<utils::NotNull<clients::http::MiddlewareBase*>> middlewares{middleware};
+    clients::http::impl::MiddlewaresPipeline{middlewares}.HookPerformRequest(clients::http::MiddlewareRequest{backend});
+}
 
 UTEST(HttpClient, PostEcho) {
     const EchoCallback cb;
@@ -651,9 +718,54 @@ UTEST(HttpClient, PostEcho) {
     }
 }
 
+UTEST(HttpClient, HeaderValidationErrorUsesOnlyExplicitLoggedUrl) {
+    const auto http_client = utest::CreateHttpClient();
+    auto request = http_client->CreateRequest().get(fmt::format("http://localhost/?query={}", kPrivateUrlMarker));
+    const auto private_url_absent = testing::Not(testing::HasSubstr(kPrivateUrlMarker));
+
+    EXPECT_THAT(
+        [&] { request.user_agent("invalid\n"); },
+        testing::ThrowsMessage<
+            clients::http::BadArgumentException>(testing::AllOf(testing::HasSubstr("<redacted>"), private_url_absent))
+    );
+
+    constexpr char kLoggedUrl[] = "http://localhost/safe";
+    request.SetLoggedUrl(kLoggedUrl);
+    EXPECT_THAT(
+        [&] { request.user_agent("invalid\n"); },
+        testing::ThrowsMessage<
+            clients::http::BadArgumentException>(testing::AllOf(testing::HasSubstr(kLoggedUrl), private_url_absent))
+    );
+}
+
+using HttpClientLogging = utest::LogCaptureFixture<>;
+
+UTEST_F(HttpClientLogging, RejectedBaggageSpanUsesOnlyExplicitLoggedUrl) {
+    const auto http_client = utest::CreateHttpClient();
+    auto request = http_client->CreateRequest().get(fmt::format("http://localhost/?query={}", kPrivateUrlMarker));
+    baggage::kInheritedBaggage.Set(baggage::Baggage{std::string{"key=value"} + '\0', {"key"}});
+
+    const auto check_span = [&](std::string_view expected_url) {
+        GetLogCapture().Clear();
+        UASSERT_THROW((void)request.async_perform(), clients::http::BadArgumentException);
+        const auto span = utest::GetSingleLog(GetLogCapture().Filter([](const utest::LogRecord& log) {
+            return log.GetTagOptional("stopwatch_name") == "GET localhost";
+        }));
+        EXPECT_EQ(span.GetTag("url.full"), expected_url);
+        EXPECT_THAT(span.GetLogRaw(), testing::Not(testing::HasSubstr(kPrivateUrlMarker)));
+    };
+
+    check_span("<redacted>");
+    constexpr char kLoggedUrl[] = "http://localhost/safe";
+    request.SetLoggedUrl(kLoggedUrl);
+    check_span(kLoggedUrl);
+}
+
 UTEST(HttpClient, StatsOnTimeout) {
     const int retries = 5;
     const utest::SimpleServer http_server{&SleepCallback};
+    RequestTimingMiddleware timing;
+    const std::vector<utils::NotNull<clients::http::MiddlewareBase*>> middlewares{timing};
     auto http_client_ptr = utest::CreateHttpClient();
 
     auto request =
@@ -663,6 +775,8 @@ UTEST(HttpClient, StatsOnTimeout) {
             .verify(true)
             .http_version(USERVER_NAMESPACE::http::HttpVersion::k11)
             .timeout(kSmallTimeout);
+    request.SetMiddlewaresList(middlewares);
+    request.SetUrlTemplate("/timeout");
 
     try {
         auto res = request.perform();
@@ -673,7 +787,11 @@ UTEST(HttpClient, StatsOnTimeout) {
 
         EXPECT_GE(e.GetStats().time_to_process, kSmallTimeout);
         EXPECT_LT(e.GetStats().time_to_process, kSmallTimeout * retries);
+        EXPECT_GT(timing.elapsed, e.GetStats().time_to_process);
     }
+    EXPECT_EQ(timing.finished_count, 1);
+    EXPECT_EQ(timing.method, clients::http::HttpMethod::kPost);
+    EXPECT_TRUE(timing.saw_timeout_template);
 
     try {
         auto res = request.perform();
@@ -685,6 +803,7 @@ UTEST(HttpClient, StatsOnTimeout) {
         EXPECT_GE(e.GetStats().time_to_process, kSmallTimeout);
         EXPECT_LT(e.GetStats().time_to_process, kSmallTimeout * retries);
     }
+    EXPECT_EQ(timing.finished_count, 2);
 }
 
 UTEST(HttpClient, CancelPre) {
@@ -1389,6 +1508,20 @@ UTEST(HttpClient, RedirectHeaders) {
     EXPECT_EQ(response->headers()[std::string_view{"XXX"}], "good");
 }
 
+UTEST(HttpClient, RedirectToNonHttpSchemeNotFollowed) {
+    auto http_client_ptr = utest::CreateHttpClient();
+    const utest::SimpleServer destination{clients::http::Response200WithHeader{"xxx: good"}};
+
+    const auto location = "ftp://" + destination.GetBaseUrl().substr(std::string_view{"http://"}.size()) + "/";
+    const utest::SimpleServer http_server_redirect{Response301WithHeader{location, ""}};
+
+    UEXPECT_THROW(
+        (void)http_client_ptr->CreateRequest().get(http_server_redirect.GetBaseUrl()).timeout(kTimeout).perform(),
+        clients::http::TechnicalError
+    );
+    EXPECT_EQ(destination.GetConnectionsOpenedCount(), 0);
+}
+
 UTEST(HttpClient, BadUrl) {
     auto http_client_ptr = utest::CreateHttpClient();
     auto request = http_client_ptr->CreateRequest();
@@ -1488,6 +1621,8 @@ UTEST(HttpClient, ReuseWithResolverError) {
     const utest::SimpleServer http_server{EchoCallback{}, utest::SimpleServer::kTcpIpV6};
 
     ResolverWrapper resolver_wrapper;
+    RequestTimingMiddleware timing;
+    const std::vector<utils::NotNull<clients::http::MiddlewareBase*>> middlewares{timing};
     auto http_client_ptr = utest::impl::CreateHttpClientCore(resolver_wrapper.fs_task_processor);
     http_client_ptr->SetDnsResolver(&resolver_wrapper.resolver);
 
@@ -1498,13 +1633,16 @@ UTEST(HttpClient, ReuseWithResolverError) {
             .verify(true)
             .http_version(USERVER_NAMESPACE::http::HttpVersion::k11)
             .timeout(kTimeout);
+    request.SetMiddlewaresList(middlewares);
 
     UEXPECT_THROW(request.perform()->status_code(), clients::dns::ResolverException);
+    EXPECT_EQ(timing.finished_count, 1);
 
     const auto server_url = "http://[::1]:" + std::to_string(http_server.GetPort());
     auto res = request.post(server_url, kTestData).perform();
 
     EXPECT_EQ(res->body(), kTestData);
+    EXPECT_EQ(timing.finished_count, 2);
 }
 
 UTEST(HttpClient, RequestReuseBasic) {
@@ -1540,7 +1678,7 @@ UTEST(HttpClient, RequestReuseBasic) {
 UTEST(HttpClient, RequestReuseSample) {
     const EchoCallback shared_echo_callback{};
     const utest::SimpleServer http_server{shared_echo_callback, utest::SimpleServer::kTcpIpV6};
-    const utest::SimpleServer http_sleep_server{SleepCallback1s};
+    const utest::SimpleServer unavailable_server{Response503WithConnDrop{}};
 
     std::string data = "Some long long request";
     for (unsigned i = 0; i < kFewRepetitions; ++i) {
@@ -1552,10 +1690,10 @@ UTEST(HttpClient, RequestReuseSample) {
     auto resp = sample::DifferentUrlsRetry(
         data,
         *http_client_ptr,
-        kSmallTimeout,
+        kTimeout,
         {
-            http_sleep_server.GetBaseUrl(),
-            http_sleep_server.GetBaseUrl(),
+            unavailable_server.GetBaseUrl(),
+            unavailable_server.GetBaseUrl(),
             http_server.GetBaseUrl(),
             http_server.GetBaseUrl(),
         }
@@ -1567,10 +1705,10 @@ UTEST(HttpClient, RequestReuseSample) {
     resp = sample2::DifferentUrlsRetry(
         data,
         *http_client_ptr,
-        kSmallTimeout,
+        kTimeout,
         {
-            http_sleep_server.GetBaseUrl(),
-            http_sleep_server.GetBaseUrl(),
+            unavailable_server.GetBaseUrl(),
+            unavailable_server.GetBaseUrl(),
             http_server.GetBaseUrl(),
             http_server.GetBaseUrl(),
         }
@@ -1649,15 +1787,22 @@ UTEST(HttpClient, RequestReuseDifferentUrlAndTimeout) {
 
 UTEST_DEATH(HttpClientDeathTest, TestsuiteAllowedUrls) {
     const utest::SimpleServer http_server{EchoCallback{}};
+    const auto extra = std::make_shared<testsuite::HttpAllowedUrlsExtra>();
+    extra->SetAllowedUrlsExtra({http_server.GetBaseUrl()});
     auto http_client_ptr = utest::impl::CreateHttpClientCore();
     http_client_ptr->SetTestsuiteConfig({{"http://126.0.0.1"}, {}});
+    http_client_ptr->SetAllowedUrlsExtra(extra);
 
     UEXPECT_NO_THROW((void)http_client_ptr->CreateRequest().get("http://126.0.0.1").async_perform());
     UEXPECT_DEATH((void)http_client_ptr->CreateRequest().get("http://12.0.0.1").async_perform(), ".*");
 
-    http_client_ptr->SetAllowedUrlsExtra({"http://12.0"});
+    auto request = http_client_ptr->CreateRequest().get(http_server.GetBaseUrl());
+    extra->SetAllowedUrlsExtra({"http://12.0"});
+    http_client_ptr->SetTestsuiteConfig({{"http://126.0.0.2"}, {}});
+    UEXPECT_NO_THROW((void)request.async_perform());
+    UEXPECT_DEATH((void)http_client_ptr->CreateRequest().get(http_server.GetBaseUrl()).async_perform(), ".*");
     UEXPECT_NO_THROW((void)http_client_ptr->CreateRequest().get("http://12.0.0.1").async_perform());
-    UEXPECT_DEATH((void)http_client_ptr->CreateRequest().get("http://13.0.0.1").async_perform(), ".*");
+    UEXPECT_DEATH((void)http_client_ptr->CreateRequest().get("http://126.0.0.1").async_perform(), ".*");
 }
 
 UTEST(HttpClient, TestConnectTo) {

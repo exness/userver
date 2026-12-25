@@ -1,18 +1,24 @@
 default: {}
 description: |
-    Controls request and response body logging in HTTP handlers. Map from a handler path to logging settings.
-    The key is the low cardinality request path. Query parameters are not included.
-    Path parameters are included in their raw form as written in the handler config.
-    Example of key: `/v1/orders/{order_id}`.
-    The value is an object containing `request_body_size_log_limit` and `response_body_size_log_limit`.
+    Controls request and response body logging in HTTP handlers. Map from a handler lookup key to logging settings.
+    By default, the key is the low cardinality request path. Query parameters are not included, and path parameters
+    are included in their raw form as written in the handler config. Handwritten handlers may explicitly select
+    JSON masking settings by a custom handler name instead. Slash-prefixed keys are validated against registered
+    static handler paths; other custom names are not validated. Examples of keys: `/v1/orders/{order_id}` and
+    `dynamic-proxy-orders`.
+    The value contains optional size limits and independent JSON masking policies for requests and responses.
+    For custom names, each request or response limit requires a static or dynamic JSON masking policy for that body.
 schema:
     type: object
     description: |
-        Controls request and response body logging in HTTP handlers. Map from a handler path to logging settings.
-        The key is the low cardinality request path. Query parameters are not included.
-        Path parameters are included in their raw form as written in the handler config.
-        Example of key: `/v1/orders/{order_id}`.
-        The value is an object containing `request_body_size_log_limit` and `response_body_size_log_limit`.
+        Controls request and response body logging in HTTP handlers. Map from a handler lookup key to logging settings.
+        By default, the key is the low cardinality request path. Query parameters are not included, and path parameters
+        are included in their raw form as written in the handler config. Handwritten handlers may explicitly select
+        JSON masking settings by a custom handler name instead. Slash-prefixed keys are validated against registered
+        static handler paths; other custom names are not validated. Examples of keys: `/v1/orders/{order_id}` and
+        `dynamic-proxy-orders`.
+        The value contains optional size limits and independent JSON masking policies for requests and responses.
+        For custom names, each request or response limit requires a static or dynamic JSON masking policy for that body.
     example:
         /v1/orders/{order_id}:
             request_body_size_log_limit: 128
@@ -20,6 +26,16 @@ schema:
         /v1/profile:
             request_body_size_log_limit: 0
             response_body_size_log_limit: 512
+            json_response_body_masking:
+                list_mode: whitelist
+                paths:
+                  - [status]
+                  - [user, id]
+        dynamic-proxy-orders:
+            request_body_size_log_limit: 512
+            json_request_body_masking:
+                paths:
+                  - [user, phone]
     additionalProperties:
         type: object
         additionalProperties: false
@@ -34,3 +50,70 @@ schema:
                 minimum: 0
                 description: |-
                     Maximum response body size in bytes.
+
+            json_request_body_masking:
+                $ref: '#/definitions/BodyMasking'
+            json_response_body_masking:
+                $ref: '#/definitions/BodyMasking'
+    definitions:
+        BodyMasking:
+            type: object
+            additionalProperties: false
+            required:
+              - paths
+            description: |
+                Generated handlers skip masking for operations recognized as binary-only by their
+                Swagger/OpenAPI schema. Otherwise, setting a rule explicitly opts the body into JSON
+                processing, including typed responses and framework errors without a schema-defined object.
+                Handwritten handlers must opt in explicitly.
+
+                Runs after View::GetRequestBodyForLogging() for requests, or
+                View::GetResponseForLogging()/View::GetNonSchemaResponseForLogging() for responses.
+
+                Rules process the hook's output, so even a dynamic whitelist cannot restore
+                data that the hook has masked or removed.
+
+                A field stays visible only if both static and dynamic rules allow it. For mixed modes,
+                the whitelist runs first. For matching modes, static rules run first.
+                The byte limit applies to the final masked output. On truncation or a parse error, the log
+                contains a UTF-8-safe prefix and a diagnostic suffix giving the input size after custom hooks.
+                The suffix counts toward the limit. Small limits can truncate the suffix itself.
+            properties:
+                stub:
+                    type: string
+                    description: |
+                        UTF-8 replacement for masked values. A dynamic stub overrides the static stub, including when empty.
+                        If neither policy supplies a stub, the default is "...".
+                list_mode:
+                    type: string
+                    enum:
+                      - blacklist
+                      - whitelist
+                    default: blacklist
+                    description: |
+                        Blacklist masks selected subtrees; whitelist preserves only selected subtrees.
+                        An empty blacklist preserves everything; an empty whitelist masks the root.
+                paths:
+                    type: array
+                    description: |
+                        Each path is an array of object member names, called segments.
+                        For example, ["users", "phone"] has segments "users" and "phone".
+                        An empty path [] selects the root.
+
+                        Array elements need no extra segment: ["users", "phone"] selects "phone"
+                        in every object of {"users": [{"phone": "123"}, {"phone": "456"}]}.
+
+                        The segment '*' matches any object member name. For example,
+                        ["users", "*", "phone"] selects users.alice.phone and users.bob.phone.
+
+                        A named segment overrides '*' at the same level. With paths
+                        ["users", "alice", "id"] and ["users", "*", "phone"], users.alice.id and
+                        users.bob.phone are selected, but users.alice.phone is not: after choosing
+                        "alice", matching never returns to the '*' branch, even if "id" is absent.
+
+                        With the default stub, masked scalars become "...", objects "{...}", and arrays "[...]".
+                        Object and array stubs retain their braces and brackets.
+                    items:
+                        type: array
+                        items:
+                            type: string

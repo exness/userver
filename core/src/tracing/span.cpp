@@ -127,6 +127,7 @@ Span::Impl::Impl(
 )
     : name_(std::move(name)),
       is_no_log_span_(IsNoLogSpan(name_)),
+      is_root_span_(parent == nullptr),
       log_level_(is_no_log_span_ ? logging::Level::kNone : logging::Level::kInfo),
       reference_type_(reference_type),
       source_location_(source_location),
@@ -142,17 +143,20 @@ Span::Impl::Impl(
         log_extra_inheritable_ = parent->log_extra_inheritable_;
         local_log_level_ = parent->local_log_level_;
         is_sampled_ = parent->is_sampled_;
+    } else {
+        is_sampled_ = impl::ShouldSampleTrace(trace_id_);
     }
 }
 
 Span::Impl::~Impl() {
-    if (!ShouldLog() || !is_sampled_) {
+    if (!ShouldLogDefault()) {
         return;
     }
 
     {
         const impl::DetachLocalSpansScope ignore_local_span;
-        logging::LogHelper lh{logging::GetDefaultLogger(), log_level_, logging::LogClass::kTrace, source_location_};
+        const auto record_level = log_level_ == logging::Level::kNone ? logging::Level::kInfo : log_level_;
+        logging::LogHelper lh{logging::GetDefaultLogger(), record_level, logging::LogClass::kTrace, source_location_};
         std::move(*this).PutIntoLogger(lh.GetTagWriter());
     }
 }
@@ -203,11 +207,11 @@ void Span::Impl::LogTo(logging::impl::TagWriter writer) const {
     writer.PutLogExtra(log_extra_inheritable_);
     writer.PutTag(kTraceSampledTag, is_sampled_);
 
+    writer.PutTag(kTraceIdTag, GetTraceId());
     if (const auto span_id = GetSpanIdForChildLogs()) {
-        writer.PutTag(kTraceIdTag, GetTraceId());
         writer.PutTag(kSpanIdTag, *span_id);
-        writer.PutTag(kLinkTag, GetLink());
     }
+    writer.PutTag(kLinkTag, GetLink());
 }
 
 void Span::Impl::DetachFromCoroStack() noexcept { unlink(); }
@@ -224,7 +228,15 @@ std::string_view Span::Impl::GetParentIdForLogging(const Span::Impl* parent) {
     return parent->GetSpanIdForChildLogs().value_or(std::string_view{});
 }
 
-bool Span::Impl::ShouldLog() const {
+bool Span::Impl::ShouldLogDefault() const { return is_sampled_ && ShouldLogAtLevel(); }
+
+bool Span::Impl::ShouldLogAtLevel() const {
+    if (is_no_log_span_) {
+        return false;
+    }
+    if (span_writing_forced_) {
+        return true;
+    }
     /* We must honour default log level, but use span's level from ourselves,
      * not the previous spans.
      * If local_log_level is set, it overrides the global level in both
@@ -240,12 +252,16 @@ bool Span::Impl::ShouldLog() const {
     if (local_log_level_.has_value()) {
         return true;
     }
+    const auto span_log_level = GetSpanLogLevel();
+    if (span_log_level.has_value()) {
+        return span_log_level.value() <= log_level_;
+    }
     return logging::impl::ShouldLogNoSpan(logging::GetDefaultLogger(), log_level_);
 }
 
 std::optional<std::string_view> Span::Impl::GetSpanIdForChildLogs() const noexcept {
-    if (ShouldLog()) {
-        // It's still possible for chaining to break and logs to become orphaned if ShouldLog() becomes false later.
+    if (ShouldLogAtLevel()) {
+        // It's still possible for chaining to break and logs to become orphaned if the log level changes later.
         // TODO set a flag on the current span to force it to be logged in that case?
         return GetSpanId();
     }
@@ -403,6 +419,12 @@ void Span::SetLocalLogLevel(std::optional<logging::Level> log_level) noexcept { 
 
 std::optional<logging::Level> Span::GetLocalLogLevel() const noexcept { return pimpl_->local_log_level_; }
 
+void Span::SetSpanForcedWriting(bool span_writing_forced) noexcept {
+    pimpl_->span_writing_forced_ = span_writing_forced;
+}
+
+bool Span::IsSpanForcedWriting() const noexcept { return pimpl_->span_writing_forced_; }
+
 void Span::AddTag(std::string key, logging::LogExtra::Value value) {
     pimpl_->log_extra_inheritable_.Extend(std::move(key), std::move(value));
 }
@@ -437,7 +459,7 @@ void Span::SetLink(std::string_view link) { pimpl_->SetLink(link); }
 
 void Span::SetParentLink(std::string_view parent_link) { pimpl_->SetParentLink(parent_link); }
 
-bool Span::ShouldLogDefault() const noexcept { return pimpl_->ShouldLog(); }
+bool Span::ShouldLogDefault() const noexcept { return pimpl_->ShouldLogDefault(); }
 
 bool Span::IsSampled() const noexcept { return pimpl_->is_sampled_; }
 
@@ -466,6 +488,10 @@ std::string_view Span::GetLink() const noexcept { return pimpl_->GetLink(); }
 std::string_view Span::GetParentLink() const noexcept { return pimpl_->GetParentLink(); }
 
 std::optional<std::string_view> Span::GetSpanIdForChildLogs() const noexcept { return pimpl_->GetSpanIdForChildLogs(); }
+
+std::string_view Span::GetSpanIdForPropagation() const noexcept {
+    return pimpl_->GetSpanIdForChildLogs().value_or(pimpl_->GetSpanId());
+}
 
 std::string_view Span::GetName() const noexcept { return pimpl_->GetName(); }
 

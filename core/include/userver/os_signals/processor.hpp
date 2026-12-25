@@ -5,7 +5,6 @@
 
 #include <userver/concurrent/async_event_channel.hpp>
 #include <userver/engine/task/task_processor_fwd.hpp>
-#include <userver/os_signals/subscriber.hpp>
 #include <userver/utils/impl/internal_tag.hpp>
 
 USERVER_NAMESPACE_BEGIN
@@ -38,24 +37,37 @@ class Processor final {
 public:
     explicit Processor(engine::TaskProcessor& task_processor);
 
-    /// Listen for a specific signal `signum`. See the other overload for
-    /// subscription to both signals.
+    /// @brief Listens for a specific signal during the resource scope lifetime.
+    /// @param scopes storage that owns the subscription lifetime.
+    /// See @ref resource_scopes_parameter "where to obtain scopes".
+    /// @param obj object on which to invoke the callback.
+    /// @param name subscriber name.
+    /// @param signum signal number to listen for.
+    /// @param func member function to invoke.
     template <class Class>
-    Subscriber AddListener(Class* obj, std::string_view name, int signum, void (Class::*func)()) {
-        auto execute = [obj, func, signum](int sig) {
+    void AddListener(
+        utils::ResourceScopeStorage& scopes,
+        Class* obj,
+        std::string_view name,
+        int signum,
+        void (Class::*func)()
+    ) {
+        channel_.AddListener(scopes, concurrent::FunctionId(obj), name, [obj, func, signum](int sig) {
             if (sig == signum) {
                 (obj->*func)();
             }
-        };
-
-        return channel_.AddListener(concurrent::FunctionId(obj), name, std::move(execute));
+        });
     }
 
-    /// Listen for all the OS signals.
+    /// @brief Listens for all OS signals during the resource scope lifetime.
+    /// @param scopes storage that owns the subscription lifetime.
+    /// See @ref resource_scopes_parameter "where to obtain scopes".
+    /// @param obj object on which to invoke the callback.
+    /// @param name subscriber name.
+    /// @param func member function to invoke.
     template <class Class>
-    Subscriber AddListener(Class* obj, std::string_view name, void (Class::*func)(int /*signum*/)) {
-        auto execute = [obj, func](int sig) { (obj->*func)(sig); };
-        return channel_.AddListener(concurrent::FunctionId(obj), name, std::move(execute));
+    void AddListener(utils::ResourceScopeStorage& scopes, Class* obj, std::string_view name, void (Class::*func)(int)) {
+        channel_.AddListener(scopes, obj, name, func);
     }
 
     /// @cond

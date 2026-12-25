@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+#include <vector>
+
 #include <userver/storages/redis/base.hpp>
 
 USERVER_NAMESPACE_BEGIN
@@ -35,6 +38,7 @@ struct Event {
     // Only used for kRebalanceRequested. If false, keeping the current
     // subscription after a failed rebalance is not a valid fallback.
     bool current_server_available{true};
+    std::size_t subscribe_request_id{0};
 };
 
 struct Action {
@@ -61,6 +65,7 @@ struct Action {
 
     Type type;
     ServerId server_id;
+    std::size_t subscribe_request_id{0};
 };
 
 class Fsm {
@@ -74,7 +79,18 @@ public:
     std::vector<Action> PopAllPendingActions();
 
     ServerId GetCurrentServerId() const;
+
     bool CanBeRebalanced() const;
+
+    /// Return the destination if this reply belongs to the pending move.
+    ServerId GetRebalanceTarget(const Event& event) const;
+
+    /// Keep the source and wait for cleanup of the rejected destination.
+    void RejectSubscribeAck(const Event& event);
+
+    ServerId GetRejectedTarget() const;
+
+    void UnsubscribeRejectedTarget();
 
     std::chrono::steady_clock::time_point GetCurrentServerTimePoint() const;
 
@@ -94,8 +110,10 @@ private:
            reply */
         kRebalancingWaitSubscribe,
 
-        /* We've sent unsubscribe command with rebalancing_server_id, waiting the
-           reply */
+        // Redis may unsubscribe the rejected destination automatically after a slot move.
+        kRebalancingWaitAutoUnsubscribe,
+
+        // Waiting for an explicit unsubscribe from the old source or a rejected destination.
         kRebalancingWaitUnsubscribe,
 
         /* We're unsubscribed */
@@ -104,10 +122,15 @@ private:
 
     void SetNeedSubscription(bool need_subscription);
 
+    void FinishRebalance();
+
     void HandleSubscribing(const Event& event);
+    bool HandlePreviousSubscribeReply(const Event& event);
     void HandleSubscribed(const Event& event);
     void HandleUnsubscribing(const Event& event);
+
     void HandleRebalancingWaitSubscribe(const Event& event);
+
     void HandleRebalancingWaitUnsubscribe(const Event& event);
     void HandleUnsubscribed(const Event& event);
 
@@ -127,6 +150,9 @@ private:
     // we're either subscribed on this id or sent a subscription request
     ServerId current_server_id_;
     ServerId rebalancing_server_id_;
+    std::size_t last_subscribe_request_id_{0};
+    std::size_t current_subscribe_request_id_{0};
+    std::size_t rebalancing_subscribe_request_id_{0};
 
     std::chrono::steady_clock::time_point current_server_subscription_tp_;
 

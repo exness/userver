@@ -1,13 +1,17 @@
 #include <userver/utest/utest.hpp>
 
+#include <atomic>
+#include <cstdint>
 #include <thread>
 
 #include <userver/engine/sleep.hpp>
 #include <userver/logging/log.hpp>
+#include <userver/storages/redis/health_check_param.hpp>
 #include <userver/storages/redis/reply.hpp>
 #include <userver/utils/scope_guard.hpp>
 
 #include <storages/redis/impl/keyshard_impl.hpp>
+#include <storages/redis/impl/reply_status_strings.hpp>
 #include <storages/redis/impl/server_common_sentinel_test.hpp>
 
 USERVER_NAMESPACE_BEGIN
@@ -28,16 +32,26 @@ auto MakeGetRequest(
     return sentinel.MakeRequest({"get", key}, key, false, sentinel.GetCommandControl(cc));
 }
 
-bool CheckMasterChanged(storages::redis::impl::Sentinel& sentinel, const size_t expected_idx, int magic_value) {
-    for (auto i = 0; i < kSentinelChangeHostsMaxAttempts; ++i) {
-        auto res = MakeGetRequest(sentinel, "value").Get();
-        LOG_DEBUG() << "got reply with type=" << res->data.GetTypeString() << " data=" << res->data.ToDebugString();
-        if (static_cast<size_t>(res->data.GetInt() - magic_value) == expected_idx) {
-            return true;
+::testing::AssertionResult CheckMasterChanged(
+    storages::redis::impl::Sentinel& sentinel,
+    size_t expected_idx,
+    int magic_value
+) {
+    const auto expected_value = magic_value + static_cast<std::int64_t>(expected_idx);
+    for (int attempt = 1;; ++attempt) {
+        const auto reply = MakeGetRequest(sentinel, "value").Get();
+        LOG_DEBUG() << "got reply with type=" << reply->data.GetTypeString() << " data=" << reply->data.ToDebugString();
+        if (reply->IsOk() && reply->data.IsInt() && reply->data.GetInt() == expected_value) {
+            return ::testing::AssertionSuccess();
+        }
+        if (attempt == kSentinelChangeHostsMaxAttempts) {
+            return ::testing::AssertionFailure()
+                   << "Expected master " << expected_idx << " to return " << expected_value
+                   << ", last GET reply had status=" << storages::redis::ToString(reply->status)
+                   << " type=" << reply->data.GetTypeString() << " data=" << reply->data.ToDebugString();
         }
         engine::SleepFor(kSentinelChangeHostsWaitingTime);
     }
-    return false;
 }
 
 template <typename RedisTest>
@@ -89,6 +103,58 @@ UTEST(Redis, SentinelSingleMaster) {
     EXPECT_TRUE(res->data.GetInt() == magic_value);
 }
 
+UTEST(Redis, SentinelRetriesKeepOverallTimeout) {
+    const size_t master_count = 1;
+    const size_t slave_count = 0;
+    const size_t sentinel_count = 1;
+    const auto reply_delay = kSuccessTimeout / 20;
+    std::atomic<size_t> attempts{0};
+
+    SentinelTest sentinel_test(sentinel_count, master_count, slave_count);
+    auto& sentinel = sentinel_test.SentinelClient();
+    auto& master = sentinel_test.Master();
+    master.RegisterHandlerFunc("GET", {}, [&](auto connection, const auto&) {
+        if (++attempts < 3) {
+            engine::SleepFor(reply_delay);
+            master.SendReplyError(std::move(connection), "TRYAGAIN temporary failure");
+        } else {
+            master.SendReplyOk(std::move(connection), "OK");
+        }
+    });
+
+    storages::redis::CommandControl control;
+    control.timeout_single = reply_delay * 3;
+    control.timeout_all = reply_delay * 3;
+    control.max_retries = 3;
+    control.force_request_to_master = true;
+
+    const auto reply = MakeGetRequest(sentinel, "retry-timeout", control).Get();
+    ASSERT_TRUE(reply->IsOk());
+    EXPECT_EQ(attempts.load(), 3);
+}
+
+UTEST(Redis, SentinelConfiguredDisconnectGrace) {
+    const size_t master_count = 1;
+    const size_t slave_count = 0;
+    const size_t sentinel_count = 1;
+
+    SentinelTest default_test(sentinel_count, master_count, slave_count);
+    SentinelTest sentinel_test(sentinel_count, master_count, slave_count, std::chrono::seconds::zero());
+    auto& sentinel = sentinel_test.SentinelClient();
+    const storages::redis::HealthCheckParams health{storages::redis::WaitConnectedMode::kMaster};
+    ASSERT_TRUE(sentinel.IsReady(health));
+
+    default_test.Masters().clear();
+    sentinel_test.Masters().clear();
+    const auto deadline = engine::Deadline::FromDuration(utest::kMaxTestWaitTime);
+    while (sentinel.IsReady(health) && !deadline.IsReached()) {
+        engine::SleepFor(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_FALSE(sentinel.IsReady(health));
+    EXPECT_TRUE(default_test.SentinelClient().IsReady(health));
+}
+
 UTEST(Redis, SentinelMastersChanging) {
     const size_t master_count = 3;
     const size_t slave_count = 0;
@@ -112,6 +178,105 @@ UTEST(Redis, SentinelMastersChanging) {
 
         ASSERT_TRUE(CheckMasterChanged(sentinel, master_idx, magic_value_add));
     }
+}
+
+UTEST(Redis, SentinelReadonlyRefreshesMaster) {
+    const size_t master_count = 2;
+    const size_t slave_count = 0;
+    const size_t sentinel_count = 1;
+    const int magic_value_add = 0;
+
+    for (const bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        SentinelTest sentinel_test(sentinel_count, master_count, slave_count, std::chrono::seconds::zero(), enabled);
+        auto& sentinel = sentinel_test.SentinelClient();
+
+        auto old_masters_handler = sentinel_test.Sentinel().RegisterSentinelMastersHandler(
+            {{sentinel_test.RedisName(), kLocalhost, sentinel_test.Master().GetPort()}}
+        );
+        const auto deadline = engine::Deadline::FromDuration(kSuccessTimeout);
+        while (old_masters_handler->GetReplyCount() < 2 && !deadline.IsReached()) {
+            engine::SleepFor(std::chrono::milliseconds(10));
+        }
+
+        ASSERT_GE(old_masters_handler->GetReplyCount(), 2);
+        engine::SleepFor(std::chrono::milliseconds(50));
+
+        auto new_masters_handler = sentinel_test.Sentinel().RegisterSentinelMastersHandler(
+            {{sentinel_test.RedisName(), kLocalhost, sentinel_test.Master(1).GetPort()}}
+        );
+        auto readonly_handler = sentinel_test.Master().RegisterErrorReplyHandler("GET", "READONLY replica");
+        storages::redis::CommandControl cc;
+        cc.force_request_to_master = true;
+        cc.max_retries = 1;
+        auto request = MakeGetRequest(sentinel, "value", cc);
+
+        ASSERT_TRUE(readonly_handler->WaitForFirstReply(kSuccessTimeout));
+        EXPECT_TRUE(request.Get()->IsReadonlyError());
+        if (enabled) {
+            ASSERT_TRUE(new_masters_handler->WaitForFirstReply(std::chrono::milliseconds(1500)));
+            ASSERT_TRUE(sentinel_test.Master(1).WaitForFirstPingReply(kSuccessTimeout));
+            ASSERT_TRUE(CheckMasterChanged(sentinel, 1, magic_value_add));
+        } else {
+            EXPECT_FALSE(new_masters_handler->WaitForFirstReply(kSentinelChangeHostsWaitingTime));
+        }
+    }
+}
+
+UTEST(Redis, SentinelUnavailableMasterRefreshesTopology) {
+    const size_t master_count = 2;
+    const size_t slave_count = 0;
+    const size_t sentinel_count = 1;
+    const int magic_value_add = 0;
+    const bool enabled = true;
+    SentinelTest sentinel_test(sentinel_count, master_count, slave_count, std::chrono::seconds::zero(), enabled);
+    auto& sentinel = sentinel_test.SentinelClient();
+
+    const auto old_master_port = sentinel_test.Master().GetPort();
+    sentinel_test.Masters().at(0).reset();
+    const storages::redis::HealthCheckParams health{storages::redis::WaitConnectedMode::kMaster};
+    const auto disconnect_deadline = engine::Deadline::FromDuration(kSuccessTimeout);
+    while (sentinel.IsReady(health) && !disconnect_deadline.IsReached()) {
+        engine::SleepFor(std::chrono::milliseconds(10));
+    }
+
+    ASSERT_FALSE(sentinel.IsReady(health));
+    auto old_masters_handler =
+        sentinel_test.Sentinel()
+            .RegisterSentinelMastersHandler({{sentinel_test.RedisName(), kLocalhost, old_master_port}});
+    const auto deadline = engine::Deadline::FromDuration(kSuccessTimeout);
+    while (old_masters_handler->GetReplyCount() < 2 && !deadline.IsReached()) {
+        engine::SleepFor(std::chrono::milliseconds(10));
+    }
+
+    ASSERT_GE(old_masters_handler->GetReplyCount(), 2);
+    engine::SleepFor(std::chrono::milliseconds(50));
+    const auto old_reply_count = old_masters_handler->GetReplyCount();
+    storages::redis::CommandControl cc;
+    cc.force_request_to_master = true;
+    cc.max_retries = 1;
+    cc.timeout_all = std::chrono::milliseconds(100);
+    cc.timeout_single = std::chrono::milliseconds(100);
+    auto first_request = MakeGetRequest(sentinel, "value", cc);
+    static_cast<void>(first_request.Get());
+
+    const auto refresh_deadline = engine::Deadline::FromDuration(std::chrono::milliseconds(1500));
+    while (old_masters_handler->GetReplyCount() == old_reply_count && !refresh_deadline.IsReached()) {
+        engine::SleepFor(std::chrono::milliseconds(10));
+    }
+
+    ASSERT_GT(old_masters_handler->GetReplyCount(), old_reply_count);
+    engine::SleepFor(std::chrono::milliseconds(300));
+    const auto new_master_port = sentinel_test.Master(1).GetPort();
+    auto new_masters_handler =
+        sentinel_test.Sentinel()
+            .RegisterSentinelMastersHandler({{sentinel_test.RedisName(), kLocalhost, new_master_port}});
+    auto second_request = MakeGetRequest(sentinel, "value", cc);
+    static_cast<void>(second_request.Get());
+
+    ASSERT_TRUE(new_masters_handler->WaitForFirstReply(std::chrono::milliseconds(1500)));
+    ASSERT_TRUE(sentinel_test.Master(1).WaitForFirstPingReply(kSuccessTimeout));
+    ASSERT_TRUE(CheckMasterChanged(sentinel, 1, magic_value_add));
 }
 
 UTEST(Redis, SentinelMastersChangingErrors) {

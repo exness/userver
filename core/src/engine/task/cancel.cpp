@@ -1,10 +1,11 @@
 #include <userver/engine/task/cancel.hpp>
 
 #include <exception>
+#include <utility>
 
 #include <fmt/format.h>
-#include <boost/algorithm/string/replace.hpp>
 
+#include <userver/engine/exception.hpp>
 #include <userver/engine/sleep.hpp>
 #include <userver/logging/log.hpp>
 #include <userver/utils/assert.hpp>
@@ -26,7 +27,7 @@ void Unwind() {
         return;
     }
 
-    if (ctx.SetCancellable(false)) {
+    if (ctx.IsCancellable()) {
         LOG_TRACE() << "Cancelling current task" << logging::LogExtra::Stacktrace();
         // NOLINTNEXTLINE(hicpp-exception-baseclass)
         throw impl::CoroUnwinder{};
@@ -57,11 +58,19 @@ void CancellationPoint() {
     }
 }
 
+void CancellationPointWeak() {
+    if (current_task::ShouldCancel()) {
+        throw WaitInterruptedException(current_task::CancellationReason());
+    }
+}
+
 void SetDeadline(Deadline deadline) { GetCurrentTaskContext().SetCancelDeadline(deadline); }
 
 void RequestCancel() { GetCurrentTaskContext().RequestCancel(TaskCancellationReason::kUserRequest); }
 
-TaskCancellationToken GetCancellationToken() { return TaskCancellationToken(GetCurrentTaskContext()); }
+TaskCancellationToken GetCancellationToken() {
+    return {TaskCancellationToken::FromContextTag{}, GetCurrentTaskContext().AcquireLocalReference()};
+}
 
 }  // namespace current_task
 
@@ -98,7 +107,9 @@ std::string_view ToString(TaskCancellationReason reason) noexcept {
 
 TaskCancellationToken::TaskCancellationToken() noexcept = default;
 
-TaskCancellationToken::TaskCancellationToken(impl::TaskContext& context) noexcept : context_(&context) {}
+TaskCancellationToken::TaskCancellationToken(FromContextTag, boost::intrusive_ptr<impl::TaskContext> context) noexcept
+    : context_(std::move(context))
+{}
 
 TaskCancellationToken::TaskCancellationToken(Task& task)
     : context_(impl::TaskContextAccessor::GetContext(task))

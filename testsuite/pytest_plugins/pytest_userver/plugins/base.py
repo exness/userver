@@ -10,7 +10,7 @@ import pytest
 
 import testsuite.plugins.network
 
-USERVER_CONFIG_HOOKS = ['userver_base_prepare_service_config']
+import pytest_userver.config
 
 
 def pytest_addoption(parser) -> None:
@@ -160,7 +160,12 @@ def _get_port(
     if not listener:
         return -1
 
-    port = listener.get('port', None) or listener.get('ports', [None])[0]
+    port = listener.get('port')
+    if not port:
+        ports = listener.get('ports', [])
+        if ports:
+            listener = ports[0]
+            port = listener.get('port')
     if isinstance(port, str) and port.startswith('$'):
         port = config_vars.get(port[1:], None) or listener.get(
             'port#fallback',
@@ -226,6 +231,7 @@ def _is_port_free(port_num: int, family: int, address: str) -> bool:
 
 
 @pytest.fixture(scope='session')
+@pytest_userver.config.patch
 def userver_base_prepare_service_config(congestion_control_fake_mode):
     def patch_config(config, config_vars):
         components = config['components_manager']['components']

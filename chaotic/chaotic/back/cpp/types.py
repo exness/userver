@@ -4,10 +4,12 @@ import dataclasses
 import itertools
 from typing import Any
 
+from chaotic import cpp_format
 from chaotic.back.cpp import type_name
 from chaotic.front import types
 
 USERVER_COLONCOLON = 'userver::'
+AUDITED_NATIVE_JSON_SCALAR_TYPES = frozenset({'bool', 'int', 'std::int32_t', 'std::int64_t', 'double', 'std::string'})
 
 
 @dataclasses.dataclass
@@ -16,6 +18,8 @@ class CppType:
     json_schema: types.Schema
     nullable: bool  # TODO: maybe move into  field?
     user_cpp_type: str | None
+
+    split_validator_includes: bool = dataclasses.field(default=False, init=False, compare=False, repr=False)
 
     _only_json_reason = ''
 
@@ -62,6 +66,12 @@ class CppType:
 
         return True
 
+    def resolved(self) -> 'CppType':
+        schema = self
+        while isinstance(schema, CppRef):
+            schema = schema.orig_cpp_type
+        return schema
+
     def visit_children(self, cb: Callable[['CppType', 'CppType'], None]) -> None:
         for subtype in self.subtypes():
             cb(subtype, self)
@@ -95,6 +105,9 @@ class CppType:
 
     def get_py_type(self) -> str:
         return self.__class__.__name__
+
+    def is_native_json_scalar(self) -> bool:
+        return False
 
     def _cpp_name(self) -> str:
         """
@@ -275,6 +288,20 @@ class CppPrimitiveValidator:
         if self.exclusiveMin is False:
             self.exclusiveMin = None
 
+    def has_constraints(self) -> bool:
+        return any(
+            constraint is not None
+            for constraint in (
+                self.min,
+                self.max,
+                self.exclusiveMin,
+                self.exclusiveMax,
+                self.minLength,
+                self.maxLength,
+                self.pattern,
+            )
+        )
+
     def is_none(self) -> bool:
         return self == CppPrimitiveValidator()
 
@@ -296,6 +323,13 @@ class CppPrimitiveType(CppType):
 
     __hash__ = CppType.__hash__
 
+    def is_native_json_scalar(self) -> bool:
+        return (
+            not self.user_cpp_type
+            and self.raw_cpp_type.in_global_scope() in AUDITED_NATIVE_JSON_SCALAR_TYPES
+            and not self.validators.has_constraints()
+        )
+
     def declaration_includes(self) -> list[str]:
         includes = []
         if self.user_cpp_type:
@@ -314,10 +348,28 @@ class CppPrimitiveType(CppType):
 
     def definition_includes(self) -> list[str]:
         includes = ['userver/chaotic/primitive.hpp']
-        if not self.validators.is_none():
-            includes.append('userver/chaotic/validators.hpp')
-        if self.validators.pattern:
-            includes.append('userver/chaotic/validators_pattern.hpp')
+        if not self.split_validator_includes:
+            if not self.validators.is_none():
+                includes.append('userver/chaotic/validators.hpp')
+            if self.validators.pattern:
+                includes.append('userver/chaotic/validators_pattern.hpp')
+        else:
+            if self.validators.min is not None:
+                includes.append('userver/chaotic/validators/minimum.hpp')
+            if self.validators.max is not None:
+                includes.append('userver/chaotic/validators/maximum.hpp')
+            if self.validators.exclusiveMin is not None:
+                includes.append('userver/chaotic/validators/exclusive_minimum.hpp')
+            if self.validators.exclusiveMax is not None:
+                includes.append('userver/chaotic/validators/exclusive_maximum.hpp')
+            if self.validators.pattern is not None:
+                includes.append('userver/chaotic/validators/pattern.hpp')
+            if self.validators.minLength is not None and self.validators.maxLength is not None:
+                includes.append('userver/chaotic/validators/min_max_length.hpp')
+            elif self.validators.minLength is not None:
+                includes.append('userver/chaotic/validators/min_length.hpp')
+            elif self.validators.maxLength is not None:
+                includes.append('userver/chaotic/validators/max_length.hpp')
         if self.user_cpp_type:
             includes.append('userver/chaotic/with_type.hpp')
         return includes
@@ -341,9 +393,13 @@ class CppPrimitiveType(CppType):
                 f', USERVER_NAMESPACE::chaotic::ExclusiveMaximum<{type_name_ns}::k{type_name_decl}ExclusiveMaximum>'
             )
 
-        if self.validators.minLength is not None:
+        if self.validators.minLength is not None and self.validators.maxLength is not None:
+            validators += (
+                f', USERVER_NAMESPACE::chaotic::MinMaxLength<{self.validators.minLength}, {self.validators.maxLength}>'
+            )
+        elif self.validators.minLength is not None:
             validators += f', USERVER_NAMESPACE::chaotic::MinLength<{self.validators.minLength}>'
-        if self.validators.maxLength is not None:
+        elif self.validators.maxLength is not None:
             validators += f', USERVER_NAMESPACE::chaotic::MaxLength<{self.validators.maxLength}>'
 
         if self.validators.pattern is not None:
@@ -526,6 +582,9 @@ class CppRef(CppType):
 
     __hash__ = CppType.__hash__
 
+    def is_native_json_scalar(self) -> bool:
+        return not self.indirect and not self.self_ref and self.orig_cpp_type.is_native_json_scalar()
+
     @property
     def default(self) -> str:
         return self.orig_cpp_type.default  # type: ignore
@@ -645,7 +704,8 @@ class CppStringEnumItem:
 class CppStringEnum(CppType):
     name: str
     enums: list[CppStringEnumItem]
-    default: EnumItemName | None
+    default: str | None
+    with_fallback: bool = False
 
     __hash__ = CppType.__hash__
 
@@ -676,14 +736,64 @@ class CppStringEnum(CppType):
         return True
 
 
+@dataclasses.dataclass(kw_only=True)
+class CppOpenEnum(CppPrimitiveType):
+    known: CppStringEnum
+
+    KNOWN_X_PROPERTIES = ['x-usrv-cpp-type', 'x-taxi-cpp-type']
+
+    __hash__ = CppType.__hash__
+
+    def subtypes(self) -> list[CppType]:
+        return [self.known]
+
+    def cpp_user_name(self) -> str:
+        if self.user_cpp_type:
+            return super().cpp_user_name()
+        return f'USERVER_NAMESPACE::utils::OpenEnum<{self.known.cpp_global_name()}>'
+
+    def parser_type(self, ns: str, name: str) -> str:
+        if self.user_cpp_type:
+            return super().parser_type(ns, name)
+        return f'USERVER_NAMESPACE::chaotic::Primitive<{self.cpp_user_name()}>'
+
+    def is_native_json_scalar(self) -> bool:
+        return False
+
+    def declaration_includes(self) -> list[str]:
+        includes = super().declaration_includes() + self.known.declaration_includes()
+        if not self.user_cpp_type:
+            includes.append('userver/chaotic/io/userver/utils/open_enum.hpp')
+        return includes
+
+    def definition_includes(self) -> list[str]:
+        return super().definition_includes() + self.known.definition_includes()
+
+
 @dataclasses.dataclass
 class CppStructField:
     name: str
     required: bool
     schema: CppType
+    default_getter: str | None = dataclasses.field(init=False, default=None)
 
     def _default(self) -> Any | None:
         return getattr(self.schema, 'default', None)
+
+    def has_array_default(self) -> bool:
+        return isinstance(self._default(), list)
+
+    def needs_default_getter(self) -> bool:
+        if self.is_open_enum():
+            return not self.required and (self.schema.nullable or self._default() is not None)
+        return self.has_array_default()
+
+    def array_default_expr(self) -> str:
+        array = self.schema.resolved()
+        assert isinstance(array, CppArray) and array.default_cpp_expr is not None
+        if isinstance(self.schema, CppRef) and self.schema.indirect:
+            return f'{self.schema.cpp_user_name()}{{{array.default_cpp_expr}}}'
+        return array.default_cpp_expr
 
     def get_default_cpp_type(self) -> str:
         default = self._default()
@@ -693,7 +803,7 @@ class CppStructField:
             cpp_type = default.rsplit('::', 1)[0]
             return cpp_type
         elif isinstance(default, str):
-            return 'std::string_view'
+            return 'USERVER_NAMESPACE::utils::StringLiteral'
         elif isinstance(default, bool):
             return 'bool'
         elif isinstance(default, float):
@@ -708,6 +818,8 @@ class CppStructField:
         elif isinstance(default, EnumItemName):
             return f'{default}'
         elif isinstance(default, str):
+            if self.is_open_enum():
+                return cpp_format.string_literal(default)
             return f'"{default}"'
         elif isinstance(default, bool):
             if default:
@@ -722,8 +834,7 @@ class CppStructField:
         if isinstance(default, int):
             return f'std::int64_t{{{default}}}'
         elif isinstance(default, str) and default.startswith('"'):
-            # TODO: return f'USERVER_NAMESPACE::utils::StringLiteral{{{default}}}'
-            return f'std::string_view{{{default}}}'
+            return f'USERVER_NAMESPACE::utils::StringLiteral{{{default}}}'
         else:
             return f'{default}'
 
@@ -732,8 +843,12 @@ class CppStructField:
         if not default:
             return default
 
+        if self.is_open_enum():
+            return f'USERVER_NAMESPACE::chaotic::ConvertTo<{self.schema.cpp_user_name()}>(std::string{{{default}}})'
         if self.schema.user_cpp_type:
-            if isinstance(default, str):
+            if isinstance(default, str) and default.startswith('"'):
+                default = f'USERVER_NAMESPACE::utils::StringLiteral{{{default}}}'
+            elif isinstance(default, str):
                 default = f'std::string_view({default})'
             elif isinstance(default, int):
                 default = f'{default}LL'
@@ -751,9 +866,34 @@ class CppStructField:
         else:
             return cpp_type
 
+    def is_open_enum(self) -> bool:
+        return isinstance(self.schema.resolved(), CppOpenEnum)
+
+    def must_serialize_null(self) -> bool:
+        return self.is_open_enum() and self.schema.nullable and (self.required or self._default() is not None)
+
     def is_optional(self) -> bool:
+        if self.schema.nullable and self.is_open_enum():
+            return True
         optional = not self.required or self.schema.nullable
         return optional and self._default() is None
+
+    def is_required_to_parse(self) -> bool:
+        """True if parsing the object throws whenever this property is missing."""
+        if not self.required or self.schema.nullable or self._default() is not None:
+            return False
+
+        return isinstance(
+            self.schema.resolved(),
+            (CppPrimitiveType, CppStringWithFormat, CppIntEnum, CppStringEnum, CppStruct, CppArray),
+        )
+
+    def enum_type(self) -> CppType | None:
+        """The enum type of this property, or None if the property is not an enum."""
+        schema = self.schema.resolved()
+        if isinstance(schema, (CppIntEnum, CppStringEnum)):
+            return schema
+        return None
 
     def cpp_field_name(self) -> str:
         return self.name
@@ -778,11 +918,18 @@ class CppStructField:
         name = self.cpp_field_name()
         nullable = self.schema.nullable
 
+        if nullable and self.is_open_enum():
+            type_ = f'std::optional<{type_}>'
+            nullable = False
+
         if self.required:
             if nullable:
                 mode = f'{ch}::Optional<{type_}>'
             else:
                 mode = f'{ch}::Required<{type_}>'
+        elif self.default_getter:
+            getter = f'{object_type}::{self.default_getter}'
+            mode = f'{ch}::DefaultedLazy<{type_}, {getter}>'
         elif self._default() is None:
             assert not nullable
             mode = f'{ch}::Optional<{type_}>'
@@ -826,6 +973,30 @@ class CppStruct(CppType):
             return True
         return False
 
+    def assign_default_getters(self) -> None:
+        fields = [field for field in self.fields.values() if field.needs_default_getter()]
+        if not fields:
+            return
+
+        used = {field.name for field in self.fields.values()}
+        used.add(self.cpp_local_name())
+        # Arrays and variants can introduce their item types in the enclosing struct.
+        pending = self.subtypes()
+        while pending:
+            subtype = pending.pop()
+            used.add(subtype.cpp_local_name())
+            if not isinstance(subtype, CppStruct):
+                pending.extend(subtype.subtypes())
+
+        suffixes = itertools.count(1)
+        for field in fields:
+            base = f'GetFieldDefault{field.name}'
+            name = base
+            while name in used:
+                name = f'{base}{next(suffixes)}'
+            used.add(name)
+            field.default_getter = name
+
     def _is_default_dict(self) -> bool:
         return self.autodiscover_default_dict and self._is_default_dict_candidate()
 
@@ -861,12 +1032,7 @@ class CppStruct(CppType):
             case _:
                 unknown_fields = f'{ch}::UnknownFields::StoreTyped<{self.extra_type.parser_type(ch, name)}>'
 
-        fields = [
-            self.fields[field].descriptor_type(
-                name,
-            )
-            for field in self.fields
-        ]
+        fields = [field.descriptor_type(name) for field in self.fields.values()]
 
         template_args = ', '.join([name, unknown_fields] + fields)
         parser_type = f'{ch}::Object<{template_args}>'
@@ -918,6 +1084,8 @@ class CppStruct(CppType):
             'userver/chaotic/primitive.hpp',
             'userver/chaotic/with_type.hpp',
         ]
+        if any(field.has_array_default() for field in self.fields.values()):
+            includes.append('userver/chaotic/array.hpp')
         if self.extra_type or self.strict_parsing:
             includes.append('userver/chaotic/additional_properties.hpp')
             includes.append('userver/utils/trivial_map.hpp')  # for kPropertiesNames
@@ -973,6 +1141,8 @@ class CppArray(CppType):
     items: CppType
     container: str
     validators: CppArrayValidator
+    default: list[Any] | None = None
+    default_cpp_expr: str | None = dataclasses.field(init=False, default=None, compare=False, repr=False)
 
     KNOWN_X_PROPERTIES = [
         'x-usrv-cpp-type',
@@ -1015,10 +1185,19 @@ class CppArray(CppType):
         return includes
 
     def definition_includes(self) -> list[str]:
-        return [
+        includes = [
             'userver/chaotic/array.hpp',
             'userver/chaotic/with_type.hpp',
         ] + self.items.definition_includes()
+        if not self.split_validator_includes:
+            return includes
+        if self.validators.minItems is not None:
+            includes.append('userver/chaotic/validators/min_items.hpp')
+        if self.validators.maxItems is not None:
+            includes.append('userver/chaotic/validators/max_items.hpp')
+        if self.validators.uniqueItems:
+            includes.append('userver/chaotic/validators/unique_items.hpp')
+        return includes
 
     def sax_parser_includes(self) -> list[str]:
         return super().sax_parser_includes() + self.items.sax_parser_includes()

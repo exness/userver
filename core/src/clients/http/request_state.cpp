@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <ranges>
 #include <string_view>
 
@@ -9,11 +10,14 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <openssl/asn1.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include <curl-ev/easy.hpp>
 #include <curl-ev/error_code.hpp>
-#include <userver/baggage/baggage.hpp>
+#include <curl-ev/url.hpp>
+#include <userver/baggage/baggage_manager.hpp>
 #include <userver/clients/dns/resolver.hpp>
 #include <userver/clients/http/connect_to.hpp>
 #include <userver/clients/http/websocket_response.hpp>
@@ -109,20 +113,6 @@ std::size_t RfindNotSpace(std::string_view str) noexcept { return str.find_last_
 std::string_view SkipSpaceTab(std::string_view str) noexcept {
     const auto pos = str.find_first_not_of(" \t");
     return str.substr(pos == std::string_view::npos ? str.size() : pos);
-}
-
-// TODO: very low-level, do it in another place
-void SetBaggageHeader(curl::easy& e) {
-    const auto* baggage = baggage::kInheritedBaggage.GetOptional();
-    if (baggage != nullptr) {
-        LOG_DEBUG() << fmt::format("Send baggage: {}", baggage->ToString());
-        e.add_header(
-            USERVER_NAMESPACE::http::headers::kXBaggage,
-            baggage->ToString(),
-            curl::easy::EmptyHeaderAction::kDoNotSend,
-            curl::easy::DuplicateHeaderAction::kReplace
-        );
-    }
 }
 
 std::exception_ptr PrepareDeadlinePassedException(std::string_view url, LocalStats stats) {
@@ -286,9 +276,13 @@ RequestState::~RequestState() {
 
 void RequestState::follow_redirects(bool follow) {
     easy().set_follow_location(follow);
+    follow_redirects_ = follow;
     easy().set_post_redir(static_cast<long>(follow));
     if (follow) {
         easy().set_max_redirs(kMaxRedirectCount);
+        // Request::url() rejects initial FTP and FTPS URLs, but by default libcurl follows redirects to
+        // ftp:// and ftps:// (and to most other schemes before 7.65.2).
+        easy().set_redir_protocols(CURLPROTO_HTTP | CURLPROTO_HTTPS);
     }
 }
 
@@ -344,12 +338,18 @@ void RequestState::client_key_cert(crypto::PrivateKey pkey, crypto::Certificate 
         X509_get0_signature(&cert_sig, nullptr, cert_.GetNative());
         UINVARIANT(cert_sig, "Cannot get X509 certificate signature");
 
+#if OPENSSL_VERSION_NUMBER >= 0x010100000L
+        const auto* cert_sig_data = ASN1_STRING_get0_data(cert_sig);
+#else
+        const auto* cert_sig_data = ASN1_STRING_data(cert_sig);
+#endif
+
         std::string cert_id;
         cert_id.reserve(kCertIdLength);
         utils::encoding::ToHex(
             std::string_view{
-                reinterpret_cast<const char*>(cert_sig->data),
-                std::min<size_t>(cert_sig->length, kCertIdLength / 2)
+                reinterpret_cast<const char*>(cert_sig_data),
+                std::min<size_t>(ASN1_STRING_length(cert_sig), kCertIdLength / 2)
             },
             cert_id
         );
@@ -415,6 +415,7 @@ void RequestState::SetDestinationMetricNameAuto(std::string destination) {
 
 void RequestState::SetDestinationMetricName(const std::string& destination) {
     dest_req_stats_ = dest_stats_.GetStatisticsForDestination(destination);
+    sharded_dest_req_stats_ = dest_stats_.GetShardedStatisticsForDestination(destination);
 }
 
 void RequestState::SetTestsuiteConfig(const std::shared_ptr<const TestsuiteConfig>& config) {
@@ -439,6 +440,9 @@ size_t RequestState::OnHeader(void* ptr, size_t size, size_t nmemb, void* userda
     const std::string_view header{static_cast<char*>(ptr), size * nmemb};
     if (self) {
         self->ParseHeader(header);
+        if (self->redirect_url_userinfo_rejected_) {
+            return 0;
+        }
     }
     return header.size();
 }
@@ -544,7 +548,7 @@ void RequestState::OnCompleted(std::shared_ptr<RequestState> holder, std::error_
             err = easy.rate_limit_error();
         }
 
-        holder->middlewares_pipeline_.HookOnError(*holder, err);
+        holder->middlewares_pipeline_.HookOnError(holder->GetEditableRequestInstance(), err);
 
         span.AddTag(tracing::kErrorFlag, true);
         span.AddTag(tracing::kErrorMessage, err.message());
@@ -554,7 +558,7 @@ void RequestState::OnCompleted(std::shared_ptr<RequestState> holder, std::error_
             LOG_DEBUG() << "cURL error details: " << holder->errorbuffer_.data();
         }
 
-        holder->span_storage_.reset();
+        holder->FinishSpan();
 
         const utils::Overloaded visitor{
             [&holder, &err](FullBufferedData& buffered_data) {
@@ -589,9 +593,9 @@ void RequestState::OnCompleted(std::shared_ptr<RequestState> holder, std::error_
             span.AddTag(tracing::kErrorFlag, true);
         }
 
-        holder->middlewares_pipeline_.HookOnCompleted(*holder, *holder->response());
+        holder->middlewares_pipeline_.HookOnCompleted(holder->GetEditableRequestInstance(), *holder->response());
 
-        holder->span_storage_.reset();
+        holder->FinishSpan();
 
         const utils::Overloaded visitor{
             [&holder](FullBufferedData& buffered_data) {
@@ -635,7 +639,7 @@ void RequestState::OnRetry(std::shared_ptr<RequestState> holder, std::error_code
         (err && !holder->retry_.on_fails) || holder->is_cancelled_.load();
 
     if (!not_need_retry) {
-        not_need_retry = !holder->middlewares_pipeline_.HookOnRetry(*holder);
+        not_need_retry = !holder->middlewares_pipeline_.HookOnRetry(holder->GetEditableRequestInstance());
     }
 
     if (not_need_retry) {
@@ -732,13 +736,22 @@ void RequestState::ParseHeader(std::string_view header) try
     // header-field   = field-name ":" OWS field-value OWS
     // OWS            = *( SP / HTAB )
     value = SkipSpaceTab(value);
+    if (follow_redirects_ && !easy().IsUrlUserinfoAllowed() &&
+        utils::StrIcaseEqual{}(key, USERVER_NAMESPACE::http::headers::kLocation))
+    {
+        const auto status = static_cast<Status>(easy().get_response_code());
+        if (status >= Status::kMultipleChoices && status < Status::kBadRequest && curl::HasUrlUserinfo(value)) {
+            redirect_url_userinfo_rejected_ = true;
+            return;
+        }
+    }
     response_->headers().emplace(key, value);
 } catch (const std::exception& e) {
     LOG_ERROR() << "Failed to parse header: " << e.what();
 }
 
 void RequestState::SetMiddlewaresList(const std::vector<utils::NotNull<MiddlewareBase*>>& middlewares) {
-    middlewares_pipeline_ = MiddlewaresPipeline(middlewares);
+    middlewares_pipeline_ = impl::MiddlewaresPipeline(middlewares);
 }
 
 void RequestState::SetIncompleteTlsConnectionCloseExpected(bool expect) {
@@ -748,6 +761,10 @@ void RequestState::SetIncompleteTlsConnectionCloseExpected(bool expect) {
 void RequestState::SetLoggedUrl(std::string url) { log_url_ = std::move(url); }
 
 void RequestState::SetUrlTemplate(std::string url_template) { url_template_ = std::move(url_template); }
+
+void RequestState::SetExpectedStatusCodes(ExpectedStatusCodes status_codes) {
+    expected_status_codes_ = std::move(status_codes);
+}
 
 void RequestState::SetMethod(HttpMethod method) {
     switch (method) {
@@ -782,6 +799,16 @@ void RequestState::data(std::string data) {
         easy().add_header(kHeaderExpect, "", curl::easy::EmptyHeaderAction::kDoNotSend);
     }
     easy().set_post_fields(std::move(data));
+}
+
+void RequestState::ThrowInvalidHeader(const RequestState* state, const LocalStats& stats) {
+    throw BadArgumentException(
+        curl::errc::EasyErrorCode::kBadFunctionArgument,
+        "CR, LF or NUL in a request header",
+        state && state->log_url_ ? std::string_view{*state->log_url_} : "<redacted>",
+        stats,
+        ErrorKind::kClient
+    );
 }
 
 const std::string& RequestState::GetLoggedOriginalUrl() const noexcept {
@@ -881,18 +908,33 @@ void RequestState::PerformRequest(curl::easy::handler_type handler) {
     UASSERT(response_);
     response_->sink_string().clear();
     response_->body().clear();
+    redirect_url_userinfo_rejected_ = false;
+
+    handler = [holder = shared_from_this(), handler = std::move(handler)](std::error_code err) mutable {
+        if (holder->redirect_url_userinfo_rejected_) {
+            err = curl::errc::EasyErrorCode::kLoginDenied;
+        }
+        handler(err);
+    };
 
     UpdateTimeoutHeader();
 
-    middlewares_pipeline_.HookPerformRequest(*this);
+    middlewares_pipeline_.HookPerformRequest(GetEditableRequestInstance());
 
     if (resolver_ && retry_.current == 1) {
         engine::DetachUnscopedUnsafe(
             engine::AsyncNoTracing([this, holder = shared_from_this(), handler = std::move(handler)]() mutable {
-                auto exception_handler = utils::Overloaded{
-                    [](FullBufferedData& data) { data.promise.set_exception(std::current_exception()); },
-                    [](WebSocketHandshakeData& data) { data.promise.set_exception(std::current_exception()); },
-                    [](StreamData&) {},
+                const auto complete_with_exception = [this] {
+                    FinishSpan();
+                    std::visit(
+                        utils::Overloaded{
+                            [](FullBufferedData& data) { data.promise.set_exception(std::current_exception()); },
+                            [](WebSocketHandshakeData& data) { data.promise.set_exception(std::current_exception()); },
+                            [](StreamData&) {},
+                        },
+                        data_
+                    );
+                    RequestCompleted();
                 };
 
                 try {
@@ -901,12 +943,10 @@ void RequestState::PerformRequest(curl::easy::handler_type handler) {
                     return;
                 } catch (const clients::dns::ResolverException& ex) {
                     // TODO: should retry - TAXICOMMON-4932
-                    std::visit(exception_handler, data_);
+                    complete_with_exception();
                 } catch (const BaseException& ex) {
-                    std::visit(exception_handler, data_);
+                    complete_with_exception();
                 }
-                span_storage_.reset();
-                RequestCompleted();
             })
         );
     } else {
@@ -996,7 +1036,7 @@ void RequestState::HandleDeadlineAlreadyPassed() {
 
     WithRequestStats([](RequestStats& stats) { stats.AccountCancelledByDeadline(); });
 
-    span_storage_.reset();
+    FinishSpan();
 
     auto exc = PrepareDeadlinePassedException(GetLoggedOriginalUrl(), easy().get_local_stats());
 
@@ -1102,9 +1142,8 @@ void RequestState::ThrowDeadlineExpiredException() {
 }
 
 void RequestState::ResetDataForNewRequest() {
-    SetBaggageHeader(easy());
-
     response_ = std::make_shared<Response>();
+    response_->SetExpectedStatusCodes(expected_status_codes_);
     response_->SetStatusCode(Status::kInvalid);
 
     is_cancelled_ = false;
@@ -1207,15 +1246,22 @@ void RequestState::StartNewSpan(utils::impl::SourceLocation location) {
             USERVER_NAMESPACE::http::ExtractHostname(easy().get_original_url())
         );
     }
-    span_storage_.emplace(std::move(span_name), location);
+    const auto read_baggage_header = []() -> std::optional<std::string> {
+        const auto* baggage = baggage::BaggageManager::TryGetBaggage();
+        return baggage ? std::optional{baggage->ToString()} : std::nullopt;
+    };
+    auto baggage_header = read_baggage_header();
+    const bool initially_invalid_baggage = baggage_header && !curl::IsValidHeaderPart(*baggage_header);
 
+    span_storage_.emplace(std::move(span_name), location);
     auto& span = span_storage_->Get();
 
-    auto request_editable_instance = GetEditableRequestInstance();
-
-    tracing_manager_->FillRequestWithTracingContext(span, request_editable_instance);
-    middlewares_pipeline_.HookCreateSpan(*this, span);
-    span.AddTag(tracing::kUrlFull, GetLoggedOriginalUrl());
+    if (!initially_invalid_baggage) {
+        auto request_editable_instance = GetEditableRequestInstance();
+        tracing_manager_->FillRequestWithTracingContext(span, request_editable_instance);
+        middlewares_pipeline_.HookCreateSpan(request_editable_instance, span);
+        baggage_header = read_baggage_header();
+    }
     span.AddTag(
         tracing::kServerAddress,
         std::string{USERVER_NAMESPACE::http::ExtractHostname(easy().get_original_url())}
@@ -1226,13 +1272,46 @@ void RequestState::StartNewSpan(utils::impl::SourceLocation location) {
     }
     span.AddTag(tracing::kMaxAttempts, retry_.retries);
 
+    if (initially_invalid_baggage || (baggage_header && !curl::IsValidHeaderPart(*baggage_header))) {
+        if (auto* stream = std::get_if<StreamData>(&data_)) {
+            std::move(stream->queue_producer).Reset();
+        }
+        span.AddTag(tracing::kUrlFull, log_url_.value_or("<redacted>"));
+        span.AddTag(tracing::kErrorFlag, true);
+        if (initially_invalid_baggage) {
+            span_storage_.reset();
+        } else {
+            FinishSpan();
+        }
+        ThrowInvalidHeader(this);
+    }
+
     // Span is local to a Request, it is not related to current coroutine
     span.DetachFromCoroStack();
+
+    if (baggage_header) {
+        LOG_DEBUG() << fmt::format("Send baggage: {}", *baggage_header);
+        easy().add_header(
+            USERVER_NAMESPACE::http::headers::kXBaggage,
+            *baggage_header,
+            curl::easy::EmptyHeaderAction::kDoNotSend,
+            curl::easy::DuplicateHeaderAction::kReplace
+        );
+    }
+    span.AddTag(tracing::kUrlFull, GetLoggedOriginalUrl());
+}
+
+void RequestState::FinishSpan() {
+    middlewares_pipeline_.HookOnRequestFinished(GetEditableRequestInstance(), span_storage_->Get());
+    span_storage_.reset();
 }
 
 void RequestState::StartStats() {
     if (!dest_req_stats_) {
         dest_req_stats_ = dest_stats_.GetStatisticsForDestinationAuto(destination_metric_name_);
+        if (dest_req_stats_) {
+            sharded_dest_req_stats_ = dest_stats_.GetShardedStatisticsForDestination(destination_metric_name_);
+        }
     }
 
     WithRequestStats([](RequestStats& stats) { stats.Start(); });
@@ -1244,6 +1323,9 @@ void RequestState::WithRequestStats(const Func& func) {
     func(stats_);
     if (dest_req_stats_) {
         func(*dest_req_stats_);
+    }
+    if (sharded_dest_req_stats_) {
+        func(*sharded_dest_req_stats_);
     }
 }
 

@@ -159,22 +159,14 @@ public:
     /// Further updates are delivered after @ref utils::ResourceScopeStorage::AfterConstruction, including those updates
     /// that arrived before it. Unsubscribe runs in @ref utils::ResourceScopeStorage::BeforeDestruction.
     ///
-    /// @param scopes storage that owns the subscription lifetime. In a component constructor pass `context.Scopes()`
-    /// or @ref components::GetResourceScopes.
+    /// @param scopes storage that owns the subscription lifetime.
+    /// See @ref resource_scopes_parameter "where to obtain scopes".
+    /// @param obj object on which to invoke the callback.
+    /// @param name subscriber name.
+    /// @param func member function to invoke.
     template <class Class>
     void UpdateAndListen(
         utils::ResourceScopeStorage& scopes,
-        Class* obj,
-        std::string name,
-        void (Class::*func)(const std::shared_ptr<const T>&)
-    );
-
-    /// @overload
-    /// @deprecated Use the overload that takes @ref utils::ResourceScopeStorage.
-    ///
-    /// Store the returned scope as a member and call `Unsubscribe` explicitly.
-    template <class Class>
-    concurrent::AsyncEventSubscriberScope UpdateAndListen(
         Class* obj,
         std::string name,
         void (Class::*func)(const std::shared_ptr<const T>&)
@@ -282,17 +274,7 @@ void CachingComponentBase<T>::UpdateAndListen(
     std::string name,
     void (Class::*func)(const std::shared_ptr<const T>&)
 ) {
-    event_channel_.DoUpdateAndListenScoped(scopes, obj, std::move(name), func, [this, obj, func] {
-        auto ptr = Get();  // TODO: extra ref
-        (obj->*func)(ptr);
-    });
-}
-
-template <typename T>
-template <typename Class>
-concurrent::AsyncEventSubscriberScope CachingComponentBase<
-    T>::UpdateAndListen(Class* obj, std::string name, void (Class::*func)(const std::shared_ptr<const T>&)) {
-    return event_channel_.DoUpdateAndListen(obj, std::move(name), func, [&] {
+    event_channel_.DoUpdateAndListen(scopes, obj, std::move(name), func, [this, obj, func] {
         auto ptr = Get();  // TODO: extra ref
         (obj->*func)(ptr);
     });

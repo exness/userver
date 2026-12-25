@@ -6,6 +6,7 @@
 #include <userver/engine/sleep.hpp>
 #include <userver/formats/json/serialize.hpp>
 #include <userver/formats/json/value.hpp>
+#include <userver/logging/log.hpp>
 #include <userver/tracing/manager.hpp>
 #include <userver/tracing/opentelemetry.hpp>
 #include <userver/tracing/span.hpp>
@@ -295,6 +296,140 @@ UTEST_F(Span, SpanLogLevelLowerThanGlobal) {
 
     EXPECT_THAT(GetStreamString(), Not(HasSubstr("not_logged_span")));
     EXPECT_THAT(GetStreamString(), HasSubstr("parent_span"));
+}
+
+UTEST_F(Span, GlobalSpanLogLevelOverridesDefaultLogger) {
+    const logging::DefaultLoggerLevelScope default_logger_level{logging::Level::kWarning};
+    tracing::SetSpanLogLevel(logging::Level::kInfo);
+
+    {
+        const tracing::Span span{"info_span"};
+        LOG_INFO() << "info_message";
+    }
+    logging::LogFlush();
+
+    EXPECT_THAT(GetStreamString(), HasSubstr("stopwatch_name=info_span"));
+    EXPECT_THAT(GetStreamString(), Not(HasSubstr("text=info_message")));
+}
+
+UTEST_F(Span, GlobalSpanLogLevelCanSuppressSpan) {
+    tracing::SetSpanLogLevel(logging::Level::kWarning);
+
+    {
+        const tracing::Span span{"info_span"};
+        EXPECT_FALSE(span.GetSpanIdForChildLogs().has_value());
+    }
+    logging::LogFlush();
+
+    EXPECT_THAT(GetStreamString(), Not(HasSubstr("stopwatch_name=info_span")));
+}
+
+UTEST_F(Span, NotLoggableRootSpanKeepsTraceIdInLogs) {
+    tracing::SetSpanLogLevel(logging::Level::kWarning);
+
+    std::string trace_id;
+    std::string span_id;
+    std::string link;
+    {
+        const tracing::Span span{"info_span"};
+        ASSERT_FALSE(span.GetSpanIdForChildLogs().has_value());
+        EXPECT_EQ(span.GetSpanIdForPropagation(), span.GetSpanId());
+        trace_id = span.GetTraceId();
+        span_id = span.GetSpanId();
+        link = span.GetLink();
+        LOG_WARNING() << "warning_message";
+    }
+    logging::LogFlush();
+
+    EXPECT_THAT(
+        GetStreamString(),
+        testing::AllOf(
+            HasSubstr("text=warning_message"),
+            HasSubstr("trace_id=" + trace_id),
+            HasSubstr("link=" + link),
+            Not(HasSubstr("span_id=")),
+            Not(HasSubstr(span_id)),
+            Not(HasSubstr("stopwatch_name=info_span"))
+        )
+    );
+}
+
+namespace {
+
+std::string GetLineWith(const std::string& logs, std::string_view substring) {
+    const auto pos = logs.find(substring);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const auto begin = logs.rfind('\n', pos);
+    const auto end = logs.find('\n', pos);
+    const auto line_begin = begin == std::string::npos ? 0 : begin + 1;
+    return logs.substr(line_begin, end == std::string::npos ? std::string::npos : end - line_begin);
+}
+
+}  // namespace
+
+UTEST_F(Span, ForceLoggingIgnoresLogLevels) {
+    const logging::DefaultLoggerLevelScope default_logger_level{logging::Level::kWarning};
+    tracing::SetSpanLogLevel(logging::Level::kWarning);
+
+    std::string forced_span_id;
+    {
+        tracing::Span span{"forced_span"};
+        span.SetLocalLogLevel(logging::Level::kError);
+        span.SetSpanForcedWriting(true);
+        EXPECT_TRUE(span.IsSpanForcedWriting());
+        EXPECT_TRUE(span.ShouldLogDefault());
+        forced_span_id = span.GetSpanId();
+        EXPECT_EQ(span.GetSpanIdForChildLogs(), forced_span_id);
+
+        const tracing::Span child{"child_span"};
+        EXPECT_FALSE(child.IsSpanForcedWriting());
+        EXPECT_FALSE(child.ShouldLogDefault());
+        EXPECT_EQ(child.GetParentId(), forced_span_id);
+        EXPECT_EQ(child.GetSpanIdForChildLogs(), forced_span_id);
+        LOG_ERROR() << "child_message";
+    }
+    logging::LogFlush();
+
+    const auto expected_span_id_tag = fmt::format("span_id={}", forced_span_id);
+    EXPECT_THAT(
+        GetStreamString(),
+        testing::AllOf(
+            HasSubstr("stopwatch_name=forced_span"),
+            Not(HasSubstr("stopwatch_name=child_span")),
+            HasSubstr(expected_span_id_tag)
+        )
+    );
+    EXPECT_THAT(GetLineWith(GetStreamString(), "text=child_message"), HasSubstr(expected_span_id_tag));
+}
+
+UTEST_F(Span, NoLogSpansSuppressForcedLogging) {
+    tracing::NoLogSpans no_logs;
+    no_logs.names = {"no_log_span"};
+    tracing::SetNoLogSpans(std::move(no_logs));
+
+    {
+        tracing::Span span{"no_log_span"};
+        EXPECT_FALSE(span.ShouldLogDefault());
+        span.SetSpanForcedWriting(true);
+        EXPECT_FALSE(span.ShouldLogDefault());
+        EXPECT_EQ(span.GetSpanIdForChildLogs(), std::nullopt);
+    }
+    logging::LogFlush();
+
+    EXPECT_THAT(GetStreamString(), Not(HasSubstr("stopwatch_name=no_log_span")));
+}
+
+UTEST_F(Span, ForceLoggingRespectsSampling) {
+    {
+        tracing::Span span{"unsampled_forced_span"};
+        span.SetSpanForcedWriting(true);
+        span.SetSampled(false);
+    }
+    logging::LogFlush();
+
+    EXPECT_THAT(GetStreamString(), Not(HasSubstr("stopwatch_name=unsampled_forced_span")));
 }
 
 UTEST_F(Span, NoLogNames) {
@@ -895,9 +1030,11 @@ UTEST_F(Span, IsSampledFalseExplicitlyInherited) {
     tracing::Span root("root");
     root.SetSampled(false);
     EXPECT_FALSE(root.IsSampled());
+    EXPECT_FALSE(root.ShouldLogDefault());
 
     const tracing::Span child("child");
     EXPECT_FALSE(child.IsSampled());
+    EXPECT_EQ(child.GetParentId(), root.GetSpanId());
 }
 
 UTEST_F(Span, IsSampledNotRetroactiveForExistingChild) {

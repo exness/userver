@@ -136,7 +136,7 @@ public:
 
     /// @brief Returns true if *this holds nothing. When `IsMissing()` returns
     /// `true` any attempt to get the actual value or iterate over *this will
-    bool IsMissing() const noexcept;
+    bool IsMissing() const noexcept { return holder_ && !value_ptr_; }
 
     /// @brief Returns true if *this holds a null (Type::kNull).
     bool IsNull() const noexcept;
@@ -283,6 +283,7 @@ private:
     void EnsureNotMissing() const;
     const impl::Value& GetNative() const;
     impl::Value& GetNative();
+    impl::Value MoveNativeOrCopy(::rapidjson::CrtAllocator& allocator) &&;
     void SetNative(impl::Value&);  // does not copy
     int GetExtendedType() const;
 

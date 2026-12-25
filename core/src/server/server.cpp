@@ -14,6 +14,7 @@
 #include <engine/ev/thread_pool.hpp>
 #include <engine/task/task_processor.hpp>
 #include <server/handlers/http_handler_base_statistics.hpp>
+#include <server/handlers/http_server_settings.hpp>
 #include <server/http/http_request_handler.hpp>
 #include <server/net/endpoint_info.hpp>
 #include <server/net/listener.hpp>
@@ -25,6 +26,7 @@
 #include <userver/engine/deadline.hpp>
 #include <userver/engine/sleep.hpp>
 #include <userver/fs/blocking/read.hpp>
+#include <userver/logging/impl/access_tskv_log_extra_registry.hpp>
 #include <userver/server/http/http_request.hpp>
 #include <userver/server/middlewares/configuration.hpp>
 #include <userver/utils/resource_scopes.hpp>
@@ -45,6 +47,7 @@ struct PortInfo final {
         const ServerConfig& config,
         const net::ListenerConfig& listener_config,
         const components::ComponentContext& component_context,
+        const logging::impl::AccessTskvLogExtraRegistry& access_tskv_registry,
         bool is_monitor
     );
 
@@ -68,6 +71,7 @@ void PortInfo::Init(
     const ServerConfig& config,
     const net::ListenerConfig& listener_config,
     const components::ComponentContext& component_context,
+    const logging::impl::AccessTskvLogExtraRegistry& access_tskv_registry,
     bool is_monitor
 ) {
     LOG_DEBUG() << "Creating listener" << (is_monitor ? " (monitor)" : "");
@@ -77,8 +81,7 @@ void PortInfo::Init(
             ? component_context.GetTaskProcessor(*listener_config.task_processor)
             : engine::current_task::GetTaskProcessor();
 
-    request_handler
-        .emplace(component_context, config.logger_access, config.logger_access_tskv, is_monitor, config.server_name);
+    request_handler.emplace(component_context, config, access_tskv_registry, is_monitor);
 
     endpoint_info = std::make_shared<net::EndpointInfo>(listener_config, *request_handler);
 
@@ -134,11 +137,6 @@ void PortInfo::Stop() {
 
 bool PortInfo::IsRunning() const noexcept { return request_handler && request_handler->IsAddHandlerDisabled(); }
 
-void WriteRateAndLegacyMetrics(utils::statistics::Writer&& writer, utils::statistics::Rate metric) {
-    writer = metric.value;
-    writer["v2"] = metric;
-}
-
 void CollectRequestPaths(const PortInfo& info, std::unordered_set<std::string>& paths) {
     if (!info.request_handler) {
         return;
@@ -176,6 +174,11 @@ public:
     const http::HttpRequestHandler& GetHttpRequestHandler(bool is_monitor) const;
     net::StatsAggregation GetServerStats() const;
     const ServerConfig& GetServerConfig() const { return config_; }
+
+    const logging::impl::AccessTskvLogExtraRegistry& GetAccessTskvLogExtraRegistry() const {
+        return access_tskv_registry_;
+    }
+
     const std::vector<std::string>& GetMiddlewares() const;
 
     RequestsView& GetRequestsView();
@@ -189,6 +192,8 @@ private:
     void OnConfigUpdate(const dynamic_config::Snapshot& snapshot);
 
     enum State : std::uint8_t { kRunning, kStoppingServing, kStoppedServing, kStopping };
+
+    const logging::impl::AccessTskvLogExtraRegistry access_tskv_registry_;
 
     PortInfo main_port_info_;
     PortInfo monitor_port_info_;
@@ -215,7 +220,8 @@ ServerImpl::ServerImpl(
     const storages::secdist::SecdistConfig& secdist,
     const components::ComponentContext& component_context
 )
-    : config_(std::move(config)),
+    : access_tskv_registry_(config.logger_access_tskv_extra_fields),
+      config_(std::move(config)),
       dynamic_config_(component_context.FindComponent<components::DynamicConfig>().GetSource()),
       metrics_storage_(component_context.FindComponent<components::StatisticsStorage>().GetMetricsStorage()),
       scopes_(component_context.Scopes())
@@ -230,12 +236,12 @@ ServerImpl::ServerImpl(
             port.ssl_ctx->SetHttpVersion(config_.listener.connection_config.http_version);
         }
     }
-    main_port_info_.Init(config_, config_.listener, component_context, false);
+    main_port_info_.Init(config_, config_.listener, component_context, access_tskv_registry_, false);
     if (config_.max_response_size_in_flight) {
         main_port_info_.data_accounter.SetMaxPendingResponsesSizeInBytes(*config_.max_response_size_in_flight);
     }
     if (config_.monitor_listener) {
-        monitor_port_info_.Init(config_, *config_.monitor_listener, component_context, true);
+        monitor_port_info_.Init(config_, *config_.monitor_listener, component_context, access_tskv_registry_, true);
     }
 
     middlewares_ =
@@ -450,20 +456,28 @@ Server::~Server() = default;
 
 const ServerConfig& Server::GetConfig() const { return pimpl_->GetServerConfig(); }
 
+logging::AccessTskvLogKey Server::GetAccessTskvLogKey(std::string_view name) const {
+    return pimpl_->GetAccessTskvLogExtraRegistry().GetFieldKey(name);
+}
+
 std::vector<std::string> Server::GetCommonMiddlewares() const { return pimpl_->GetMiddlewares(); }
+
+std::vector<std::string> Server::GetCommonMiddlewares(bool) const { return GetCommonMiddlewares(); }
+
+bool Server::GetResponseHostnameDefault(bool) const { return GetConfig().set_response_server_hostname; }
 
 void Server::WriteMonitorData(utils::statistics::Writer& writer) const {
     const auto server_stats = pimpl_->GetServerStats();
     if (auto conn_stats = writer["connections"]) {
         conn_stats["active"] = server_stats.active_connections;
-        WriteRateAndLegacyMetrics(conn_stats["opened"], server_stats.connections_created);
-        WriteRateAndLegacyMetrics(conn_stats["closed"], server_stats.connections_closed);
+        conn_stats["opened"]["v2"] = server_stats.connections_created;
+        conn_stats["closed"]["v2"] = server_stats.connections_closed;
     }
 
     if (auto request_stats = writer["requests"]) {
         request_stats["active"] = server_stats.active_request_count;
         request_stats["avg-lifetime-ms"] = pimpl_->GetAvgRequestTimeMs().count();
-        WriteRateAndLegacyMetrics(request_stats["processed"], server_stats.requests_processed_count);
+        request_stats["processed"]["v2"] = server_stats.requests_processed_count;
         request_stats["parsing"] = server_stats.parser_stats.parsing_request_count;
 
         if (auto http2_request_stats = request_stats["http2"]) {
@@ -532,9 +546,9 @@ void Server::WriteMetrics(utils::statistics::Writer& writer) const {
 void ServerImpl::OnConfigUpdate(const dynamic_config::Snapshot& snapshot) {
     const auto& config = snapshot[::dynamic_config::USERVER_HTTP_SERVER_LOGS];
     std::vector<std::string_view> missing_paths{};
-    for (const auto& [path, _] : config.extra) {
-        if (available_paths_.count(path) == 0) {
-            missing_paths.emplace_back(path);
+    for (const auto& [key, _] : config.extra) {
+        if (key.starts_with('/') && available_paths_.count(key) == 0) {
+            missing_paths.emplace_back(key);
         }
     }
     if (missing_paths.empty()) {
@@ -547,6 +561,8 @@ void ServerImpl::OnConfigUpdate(const dynamic_config::Snapshot& snapshot) {
         );
     }
 }
+
+const alerts::Source& handlers::GetInvalidRequestPathAlert() { return kInvalidRequestPath; }
 
 }  // namespace server
 

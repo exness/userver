@@ -8,6 +8,21 @@
 
 namespace ns {
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<String>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__String_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 String FromJsonString(
     std::string_view json,
     USERVER_NAMESPACE::formats::parse::To<String>)
@@ -29,6 +44,8 @@ std::string ToJsonString(const String& value) {
 bool operator==(const String & lhs,const String & rhs) {
     return true
         && lhs.foo == rhs.foo
+        && lhs.with_default == rhs.with_default
+        && lhs.duration_with_default == rhs.duration_with_default
     ;
 }
 
@@ -67,11 +84,10 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.foo) {
-        vb["foo"] =
-            USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-                *value.foo
-            };
+        vb.EmplaceNocheck("foo", *value.foo);
     }
+    vb.EmplaceNocheck("with-default", value.with_default);
+    vb["duration-with-default"] = USERVER_NAMESPACE::chaotic::WithType<USERVER_NAMESPACE::chaotic::Primitive<std::string>, std::chrono::milliseconds>{ value.duration_with_default };
 
     return vb.ExtractValue();
 }
@@ -91,6 +107,18 @@ void WriteToStream(
         sw.Key("foo");
         WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string>{
             *value.foo
+        }, sw);
+    }
+    if (hide_field_name != "with-default") {
+        sw.Key("with-default");
+        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string>{
+            value.with_default
+        }, sw);
+    }
+    if (hide_field_name != "duration-with-default") {
+        sw.Key("duration-with-default");
+        WriteToStream(USERVER_NAMESPACE::chaotic::WithType<USERVER_NAMESPACE::chaotic::Primitive<std::string>, std::chrono::milliseconds>{
+            value.duration_with_default
         }, sw);
     }
 }

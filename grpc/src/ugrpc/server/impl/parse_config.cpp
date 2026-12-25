@@ -24,6 +24,7 @@ namespace ugrpc::server::impl {
 namespace {
 
 constexpr std::string_view kTaskProcessorKey = "task-processor";
+constexpr std::string_view kAlwaysLogCallSpansKey = "always-log-call-spans";
 constexpr std::string_view kStatusCodesLogLevelKey = "status-codes-log-level";
 
 template <typename ParserFunc>
@@ -60,6 +61,20 @@ engine::TaskProcessor& ParseTaskProcessor(
     return context.GetTaskProcessor(field.As<std::string>());
 }
 
+EventEngineConfig ParseEventEngineConfig(
+    const yaml_config::YamlConfig& value,
+    const components::ComponentContext& context
+) {
+    EventEngineConfig config;
+    config.enabled = value["enabled"].As<bool>(config.enabled);
+    if (config.enabled) {
+        if (const auto task_processor = value[kTaskProcessorKey]; !task_processor.IsMissing()) {
+            config.task_processor = &ParseTaskProcessor(task_processor, context);
+        }
+    }
+    return config;
+}
+
 }  // namespace
 
 ServiceDefaults ParseServiceDefaults(
@@ -68,6 +83,8 @@ ServiceDefaults ParseServiceDefaults(
 ) {
     return ServiceDefaults{
         .task_processor = ParseOptional(value[kTaskProcessorKey], context, ParseTaskProcessor),
+        .always_log_call_spans = value[kAlwaysLogCallSpansKey].As<bool>(false),
+        .use_protobuf_arena = value["use-protobuf-arena"].As<bool>(false),
     };
 }
 
@@ -83,6 +100,8 @@ server::ServiceConfig ParseServiceConfig(
         .status_codes_log_level =
             value[kStatusCodesLogLevelKey].As<boost::container::flat_map<grpc::StatusCode, logging::Level>>({}),
         .config_source = context.FindComponent<components::DynamicConfig>().GetSource(),
+        .always_log_call_spans = value[kAlwaysLogCallSpansKey].As<bool>(defaults.always_log_call_spans),
+        .use_protobuf_arena = value["use-protobuf-arena"].As<bool>(defaults.use_protobuf_arena),
     };
 }
 
@@ -90,10 +109,12 @@ ServerConfig ParseServerConfig(const yaml_config::YamlConfig& value, const compo
     ServerConfig config;
     config.unix_socket_path = value["unix-socket-path"].As<std::optional<std::string>>();
     config.port = value["port"].As<std::optional<int>>();
+    config.use_callback_api = value["use-callback-api"].As<bool>(config.use_callback_api);
     config.completion_queue_num = value["completion-queue-count"].As<std::size_t>(2);
     config.channel_args = value["channel-args"].As<decltype(config.channel_args)>({});
     config.native_log_level = value["native-log-level"].As<logging::Level>(logging::Level::kError);
     config.enable_channelz = value["enable-channelz"].As<bool>(false);
+    config.event_engine = ParseEventEngineConfig(value["event-engine"], context);
 
     const auto ca = value["tls"]["ca"].As<std::optional<std::string>>();
     if (ca) {

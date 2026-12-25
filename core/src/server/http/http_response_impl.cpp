@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstring>
 #include <limits>
+#include <string_view>
 
 #include <fmt/compile.h>
 #include <fmt/format.h>
@@ -10,6 +11,7 @@
 #include <userver/engine/deadline.hpp>
 #include <userver/engine/io/socket.hpp>
 #include <userver/http/common_headers.hpp>
+#include <userver/http/predefined_header.hpp>
 #include <userver/logging/log.hpp>
 #include <userver/utils/assert.hpp>
 #include <userver/utils/overloaded.hpp>
@@ -32,6 +34,10 @@ constexpr std::string_view kKeyValueHeaderSeparator = ": ";
 
 constexpr std::string_view kClose = "close";
 constexpr std::string_view kKeepAlive = "keep-alive";
+
+constexpr USERVER_NAMESPACE::http::headers::PredefinedHeader kSkipHeaders[] = {
+    USERVER_NAMESPACE::http::headers::kContentLength,
+};
 
 struct DecimalString final {
     static constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::digits10 + 1;
@@ -98,6 +104,14 @@ void Http2StreamEventProducer::CloseStream(std::int32_t id) {
 HttpResponseImpl::HttpResponseImpl(const HttpRequest& request, request::ResponseDataAccounter& data_accounter)
     : HttpResponse{request, data_accounter}
 {}
+
+void HttpResponseImpl::SetTracingContext(const tracing::Span& span) {
+    UASSERT(!IsReady());
+    UASSERT(tracing_context_.IsEmpty());
+    tracing_context_.SetFromSpan(span);
+}
+
+const tracing::SpanLogContext& HttpResponseImpl::GetTracingContext() const noexcept { return tracing_context_; }
 
 HttpResponseImpl::HttpResponseImpl(
     const HttpRequest& request,
@@ -168,8 +182,6 @@ void HttpResponseImpl::SendResponse(engine::io::RwBase& socket) {
         return data - old_data_pointer;
     });
 
-    system_headers_.erase(USERVER_NAMESPACE::http::headers::kContentLength);
-    user_headers_.erase(USERVER_NAMESPACE::http::headers::kContentLength);
     if (!HasHeader(USERVER_NAMESPACE::http::headers::kDate)) {
         impl::OutputHeader(
             header,
@@ -181,8 +193,8 @@ void HttpResponseImpl::SendResponse(engine::io::RwBase& socket) {
     if (!HasHeader(USERVER_NAMESPACE::http::headers::kContentType)) {
         impl::OutputHeader(header, USERVER_NAMESPACE::http::headers::kContentType, kDefaultContentType);
     }
-    system_headers_.OutputInHttpFormat(header);
-    user_headers_.OutputInHttpFormat(header);
+    system_headers_.OutputInHttpFormat(header, impl::kSkipHeaders);
+    user_headers_.OutputInHttpFormat(header, impl::kSkipHeaders);
     if (!HasHeader(USERVER_NAMESPACE::http::headers::kConnection)) {
         impl::OutputHeader(
             header,
@@ -268,7 +280,9 @@ std::size_t HttpResponseImpl::SetBodyStreamed(
     header.clear();
     header.shrink_to_fit();  // free memory before time-consuming operation
 
-    if (is_body_forbidden) {
+    // RFC 9112, 6.3: a response to a HEAD request is terminated by the empty line after the
+    // header fields, so a peer would read the chunks that follow as the next response.
+    if (is_head_request_ || is_body_forbidden) {
         return sent_bytes;
     }
 
@@ -315,6 +329,10 @@ void HttpResponseImpl::SetStreamBody() {
         const auto body_queue = Queue::Create();
         body_stream_.emplace(body_queue->GetConsumer());
         body_stream_producer_.emplace<Queue::Producer>(body_queue->GetProducer());
+        if (is_head_request_) {
+            // Close the consumer before the handler starts producing chunks that will never be sent.
+            body_stream_.reset();
+        }
     }
     is_stream_body_ = true;
 }

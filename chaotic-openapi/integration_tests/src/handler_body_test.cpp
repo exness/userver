@@ -1,9 +1,7 @@
 #include <userver/utest/utest.hpp>
 
-#include <userver/server/http/form_data_arg.hpp>
 #include <userver/server/http/http_request_builder.hpp>
 #include <userver/utest/assert_macros.hpp>
-#include <userver/utils/impl/transparent_hash.hpp>
 
 #include <handlers/simple/formpost/handler.hpp>
 #include <handlers/simple/formpost/requests.hpp>
@@ -18,6 +16,8 @@
 #include <handlers/simple/octetget/requests.hpp>
 #include <handlers/simple/octetget/responses.hpp>
 #include <handlers/simple/serializeget/responses.hpp>
+#include <handlers/simple/sharedone/requests.hpp>
+#include <handlers/simple/sharedtwo/requests.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -89,15 +89,20 @@ UTEST(HandlerBodyFormUrlencoded, ThrowsOnMissingRequiredField) {
 // --- multipart/form-data request body ---
 
 UTEST(HandlerBodyMultipartFormData, ParsesRequiredAndOptionalFields) {
-    utils::impl::TransparentMap<std::string, std::vector<server::http::FormDataArg>, utils::StrCaseHash> form_data;
-    server::http::FormDataArg name_arg{};
-    name_arg.value = "charlie";
-    form_data["name"] = {name_arg};
-    server::http::FormDataArg count_arg{};
-    count_arg.value = "7";
-    form_data["count"] = {count_arg};
-
-    auto request = server::http::HttpRequestBuilder{}.SetFormDataArgs(std::move(form_data)).Build();
+    auto request =
+        server::http::HttpRequestBuilder{}
+            .AddHeader("Content-Type", "multipart/form-data; boundary=example")
+            .SetBody(
+                "--example\r\n"
+                "Content-Disposition: form-data; name=\"name\"\r\n\r\n"
+                "charlie\r\n"
+                "--example\r\n"
+                "Content-Disposition: form-data; name=\"count\"\r\n\r\n"
+                "7\r\n"
+                "--example--\r\n"
+            )
+            .Build();
+    request->ParseMultipartFormData();
 
     auto parsed = multipartpost::ParseRequest(*request, chaotic::openapi::To<multipartpost::Request>{});
     EXPECT_EQ(parsed.body.name, "charlie");
@@ -106,12 +111,17 @@ UTEST(HandlerBodyMultipartFormData, ParsesRequiredAndOptionalFields) {
 }
 
 UTEST(HandlerBodyMultipartFormData, ParsesWithoutOptionalField) {
-    utils::impl::TransparentMap<std::string, std::vector<server::http::FormDataArg>, utils::StrCaseHash> form_data;
-    server::http::FormDataArg name_arg{};
-    name_arg.value = "dave";
-    form_data["name"] = {name_arg};
-
-    auto request = server::http::HttpRequestBuilder{}.SetFormDataArgs(std::move(form_data)).Build();
+    auto request =
+        server::http::HttpRequestBuilder{}
+            .AddHeader("Content-Type", "multipart/form-data; boundary=example")
+            .SetBody(
+                "--example\r\n"
+                "Content-Disposition: form-data; name=\"name\"\r\n\r\n"
+                "dave\r\n"
+                "--example--\r\n"
+            )
+            .Build();
+    request->ParseMultipartFormData();
 
     auto parsed = multipartpost::ParseRequest(*request, chaotic::openapi::To<multipartpost::Request>{});
     EXPECT_EQ(parsed.body.name, "dave");
@@ -120,6 +130,7 @@ UTEST(HandlerBodyMultipartFormData, ParsesWithoutOptionalField) {
 
 UTEST(HandlerBodyMultipartFormData, ThrowsOnMissingRequiredField) {
     auto request = server::http::HttpRequestBuilder{}.Build();
+    request->ParseMultipartFormData();
 
     UEXPECT_THROW(
         multipartpost::ParseRequest(*request, chaotic::openapi::To<multipartpost::Request>{}),
@@ -192,6 +203,14 @@ UTEST(HandlerResponseSerializationDom, OptionalFieldIsOmitted) {
     response.X_Serialization_Test = "characterization";
 
     EXPECT_EQ(serializeget::SerializeResponse(response, *request), R"({"required-field":"response"})");
+}
+
+UTEST(HandlerSharedBody, PreservesRenamedFieldAcrossOperations) {
+    auto request = server::http::HttpRequestBuilder{}.AddRequestArg("wire_name", "value").Build();
+    namespace first = ::handlers::simple::sharedone;
+    namespace second = ::handlers::simple::sharedtwo;
+    EXPECT_EQ(first::ParseRequest(*request, chaotic::openapi::To<first::Request>{}).body.renamed, "value");
+    EXPECT_EQ(second::ParseRequest(*request, chaotic::openapi::To<second::Request>{}).body.renamed, "value");
 }
 
 }  // namespace

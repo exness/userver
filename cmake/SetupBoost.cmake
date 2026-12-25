@@ -10,22 +10,15 @@ option(USERVER_FORCE_DOWNLOAD_BOOST "Download Boost even if there is an installe
 )
 
 set(BOOST_VERSION 1.89.0)
-set(BOOST_INCLUDE_LIBRARIES_FIND_PACKAGE
-    atomic
-    program_options
-    filesystem
-    regex
-    locale
-    iostreams
-    context
-    coroutine
-)
+set(BOOST_INCLUDE_LIBRARIES_FIND_PACKAGE atomic program_options locale context coroutine)
+
 set(BOOST_INCLUDE_LIBRARIES
     ${BOOST_INCLUDE_LIBRARIES_FIND_PACKAGE}
     coroutine2
     stacktrace
     uuid
     lockfree
+    smart_ptr
     endian
     assert
     predef
@@ -60,6 +53,7 @@ cpmaddpackage(
     VERSION ${BOOST_VERSION}
     URL https://github.com/boostorg/boost/releases/download/boost-${BOOST_VERSION}/boost-${BOOST_VERSION}-cmake.tar.xz
         URL_HASH SHA256=67acec02d0d118b5de9eb441f5fb707b3a1cdd884be00ca24b9a73c995511f74
+    PATCHES boost_locale_pr_273.patch
     OPTIONS "BOOST_ENABLE_CMAKE ON"
             "BOOST_INCLUDE_LIBRARIES ${BOOST_INCLUDE_LIBRARIES_LIST}"
             "BOOST_SKIP_INSTALL_RULES ON"

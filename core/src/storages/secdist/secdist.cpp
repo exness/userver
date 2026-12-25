@@ -76,12 +76,6 @@ public:
 
     bool IsPeriodicUpdateEnabled() const;
 
-    concurrent::AsyncEventSubscriberScope DoUpdateAndListen(
-        concurrent::FunctionId id,
-        std::string_view name,
-        EventSource::Function&& func
-    );
-
     void DoUpdateAndListen(
         utils::ResourceScopeStorage& scopes,
         concurrent::FunctionId id,
@@ -133,18 +127,6 @@ bool Secdist::Impl::IsPeriodicUpdateEnabled() const {
     return settings_.update_period != std::chrono::milliseconds::zero();
 }
 
-concurrent::AsyncEventSubscriberScope Secdist::Impl::DoUpdateAndListen(
-    concurrent::FunctionId id,
-    std::string_view name,
-    EventSource::Function&& func
-) {
-    auto func_copy = func;
-    return channel_.DoUpdateAndListen(id, name, std::move(func), [&] {
-        const auto snapshot = GetSnapshot();
-        func_copy(*snapshot);
-    });
-}
-
 void Secdist::Impl::DoUpdateAndListen(
     utils::ResourceScopeStorage& scopes,
     concurrent::FunctionId id,
@@ -155,7 +137,7 @@ void Secdist::Impl::DoUpdateAndListen(
         const auto snapshot = GetSnapshot();
         func_copy(*snapshot);
     };
-    channel_.DoUpdateAndListenScoped(scopes, id, name, std::move(func), std::move(updater));
+    channel_.DoUpdateAndListen(scopes, id, name, std::move(func), std::move(updater));
 }
 
 void Secdist::Impl::StartUpdateTask() {
@@ -183,14 +165,6 @@ const SecdistConfig& Secdist::Get() const { return impl_->Get(); }
 rcu::ReadablePtr<SecdistConfig> Secdist::GetSnapshot() const { return impl_->GetSnapshot(); }
 
 bool Secdist::IsPeriodicUpdateEnabled() const noexcept { return impl_->IsPeriodicUpdateEnabled(); }
-
-concurrent::AsyncEventSubscriberScope Secdist::DoUpdateAndListen(
-    concurrent::FunctionId id,
-    std::string_view name,
-    EventSource::Function&& func
-) {
-    return impl_->DoUpdateAndListen(id, name, std::move(func));
-}
 
 void Secdist::DoUpdateAndListen(
     utils::ResourceScopeStorage& scopes,

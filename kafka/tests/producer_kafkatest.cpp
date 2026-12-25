@@ -2,6 +2,7 @@
 
 #include <array>
 #include <deque>
+#include <exception>
 #include <vector>
 
 #include <fmt/format.h>
@@ -275,6 +276,35 @@ UTEST_F(ProducerTest, FullQueueBulk) {
     UEXPECT_NO_THROW(producer.Send(topic, "test-key", messages));
 }
 
+UTEST_F(ProducerTest, FullQueueBulkDeadline) {
+    constexpr std::uint32_t kMaxQueueMessages{1};
+    constexpr std::size_t kMessagesCount{kMaxQueueMessages + 2};
+
+    kafka::impl::ProducerConfiguration producer_configuration{};
+    producer_configuration.delivery_timeout = std::chrono::milliseconds{1500};
+    producer_configuration.queue_buffering_max = std::chrono::milliseconds{1000};
+    producer_configuration.queue_buffering_max_messages = kMaxQueueMessages;
+
+    auto producer = MakeProducer("kafka-producer", producer_configuration);
+    const std::string topic = GenerateTopic();
+
+    std::vector<std::string> messages;
+    messages.reserve(kMessagesCount);
+    for (std::size_t send{0}; send < kMessagesCount; ++send) {
+        messages.emplace_back(fmt::format("test-msg-{}", send));
+    }
+
+    try {
+        producer.Send(topic, "test-key", messages);
+        ADD_FAILURE() << "Expected kafka::BulkSendException";
+    } catch (const kafka::BulkSendException& e) {
+        const auto& exceptions = e.GetExceptions();
+        const auto last_exception_it = exceptions.find(kMessagesCount - 1);
+        ASSERT_NE(last_exception_it, exceptions.end());
+        UEXPECT_THROW(std::rethrow_exception(last_exception_it->second), kafka::SendException);
+    }
+}
+
 UTEST_F(ProducerTest, SendCancel) {
     kafka::impl::ProducerConfiguration producer_configuration{};
     producer_configuration.delivery_timeout = std::chrono::seconds{6};
@@ -294,8 +324,8 @@ UTEST_F(ProducerTest, WaitingForMessageDelivery) {
     producer_configuration.delivery_timeout = std::chrono::milliseconds{1500};
     producer_configuration.queue_buffering_max = std::chrono::milliseconds{1000};
 
-    auto producer = std::make_unique<kafka::Producer>(utils::LazyPrvalue([this] {
-        return MakeProducer("kafka-producer");
+    auto producer = std::make_unique<kafka::Producer>(utils::LazyPrvalue([this, &producer_configuration] {
+        return MakeProducer("kafka-producer", producer_configuration);
     }));
 
     auto send_tasks = utils::GenerateFixedArray(kSendCount, [&producer, topic = GenerateTopic()](std::size_t i) {

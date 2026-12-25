@@ -3,14 +3,13 @@
 /// @file userver/logging/component.hpp
 /// @brief @copybrief components::Logging
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 
 #include <userver/components/component_fwd.hpp>
 #include <userver/components/raw_component_base.hpp>
-#include <userver/concurrent/async_event_source.hpp>
-#include <userver/os_signals/component.hpp>
-
+#include <userver/engine/task/task_processor_fwd.hpp>
 #include <userver/rcu/rcu_map.hpp>
 #include <userver/utils/fast_pimpl.hpp>
 #include <userver/utils/periodic_task.hpp>
@@ -21,9 +20,19 @@
 
 USERVER_NAMESPACE_BEGIN
 
+namespace logging {
+struct TelemetrySettings;
+}
+
+namespace utils {
+template <typename ValueType>
+class DefaultDict;
+}
+
 namespace logging::impl {
 class TpLogger;
 class TcpSocketSink;
+class TelemetrySettingsStorage;
 }  // namespace logging::impl
 
 namespace components {
@@ -106,7 +115,24 @@ public:
     /// @brief Sets a logger
     /// @param name Name of the logger
     /// @param logger Logger to set
+    ///
+    /// Captures the initial level and sampling rate and applies the current telemetry policy.
+    /// @throws std::runtime_error if logger is null, the name is already registered, or it is `default`.
     void SetLogger(const std::string& name, logging::LoggerPtr logger);
+
+    /// Replaces ordinary and external logger policies, resolving each name through
+    /// @ref utils::DefaultDict independently. Applies the stricter settings to existing
+    /// and subsequently registered loggers. Log levels never fall below their initial values.
+    /// @note For use only by @ref components::LoggingConfigurator.
+    /// @throws std::runtime_error for invalid sampling rates, without changing the policies.
+    void SetTelemetrySettings(
+        utils::DefaultDict<logging::TelemetrySettings> settings,
+        utils::DefaultDict<logging::TelemetrySettings> restrictions
+    );
+
+    /// Restores levels and sampling rates captured at logger registration and clears the policies.
+    /// @note For use only by @ref components::LoggingConfigurator.
+    void RestoreTelemetrySettings();
 
     /// @brief Returns a logger by its name
     /// @param name Name of the logger
@@ -133,12 +159,10 @@ private:
     engine::TaskProcessor& fs_task_processor_;
     std::unordered_map<std::string, std::shared_ptr<logging::impl::TpLogger>> loggers_;
     rcu::RcuMap<std::string, logging::LoggerPtr> extra_loggers_;
+    const std::unique_ptr<logging::impl::TelemetrySettingsStorage> telemetry_settings_;
     utils::PeriodicTask flush_task_;
     logging::impl::TcpSocketSink* socket_sink_{nullptr};
     utils::statistics::MetricsStoragePtr metrics_storage_;
-
-    // Subscriptions must be the last fields.
-    os_signals::Subscriber signal_subscriber_;
 };
 
 template <>

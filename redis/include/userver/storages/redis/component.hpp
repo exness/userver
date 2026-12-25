@@ -42,6 +42,16 @@ namespace components {
 /// @brief Valkey and Redis client component
 ///
 /// Provides access to a valkey or redis cluster.
+/// Set `enable_subscriptions: true` on a `groups` entry to use both
+/// @ref components::Redis::GetClient and @ref components::Redis::GetSubscribeClient
+/// with the same database name and topology. Commands and subscriptions use
+/// separate connections to the Redis nodes.
+/// Alternatively, entries in `groups` and `subscribe_groups` with the same `db`
+/// and `config_name` share topology automatically when their `sharding_strategy`,
+/// `topology_update_method` and `max_disconnect_time` match. For Redis Cluster,
+/// both entries must also agree on whether `required` is `no_wait`.
+/// Subscription settings come from `subscribe_groups`, including
+/// `allow_reads_from_master`, `per_channel_statistics` and health checks.
 ///
 /// ## Dynamic options:
 /// * @ref REDIS_COMMANDS_BUFFERING_SETTINGS
@@ -132,12 +142,16 @@ public:
     /// @brief The default name of components::Redis
     static constexpr std::string_view kName = "redis";
 
+    /// @brief Returns the command client for the named database.
     std::shared_ptr<storages::redis::Client> GetClient(
         const std::string& name,
         storages::redis::RedisWaitConnected wait_connected = {}
     ) const;
+
     [[deprecated("use GetClient()")]] std::shared_ptr<storages::redis::impl::Sentinel> Client(const std::string& name
     ) const;
+
+    /// @brief Returns the subscription client for the named database.
     std::shared_ptr<storages::redis::SubscribeClient> GetSubscribeClient(
         const std::string& name,
         storages::redis::RedisWaitConnected wait_connected = {}
@@ -165,7 +179,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<storages::redis::Client>> clients_;
     std::unordered_map<std::string, std::shared_ptr<storages::redis::SubscribeClientImpl>> subscribe_clients_;
 
-    std::shared_ptr<storages::redis::impl::HealthCheckManager> health_check_manager_;
+    std::unique_ptr<storages::redis::impl::HealthCheckManager> health_check_manager_;
 
     dynamic_config::Source config_;
 

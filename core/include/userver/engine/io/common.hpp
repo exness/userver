@@ -11,6 +11,7 @@
 #include <userver/compiler/impl/lifetime.hpp>
 #include <userver/engine/awaitable.hpp>
 #include <userver/engine/deadline.hpp>
+#include <userver/engine/io/operations.hpp>
 #include <userver/utils/assert.hpp>
 #include <userver/utils/impl/internal_tag.hpp>
 
@@ -46,7 +47,7 @@ protected:
     }
 
 private:
-    impl::AwaitableBase* ca_{nullptr};
+    engine::impl::AwaitableBase* ca_{nullptr};
 };
 
 /// @ingroup userver_base_classes
@@ -71,6 +72,11 @@ public:
 
     /// Receives at least one byte from the stream.
     [[nodiscard]] virtual size_t ReadSome(void* buf, size_t len, Deadline deadline) = 0;
+
+    /// @brief Starts receiving data into @a buffer without blocking the caller.
+    /// By default, @ref engine::io::RecvOperation::Get calls @ref engine::io::ReadableBase::ReadSome.
+    /// Keep the stream and buffer alive until the operation finishes.
+    virtual RecvOperation StartRecv(std::span<std::byte> buffer) &;
 
     /// Receives exactly len bytes from the stream.
     /// @note Can return less than len if stream is closed by peer.
@@ -98,7 +104,7 @@ protected:
     }
 
 private:
-    impl::AwaitableBase* ca_{nullptr};
+    engine::impl::AwaitableBase* ca_{nullptr};
 };
 
 /// IoData for vector send

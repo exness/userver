@@ -1,11 +1,15 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include <formats/bson/value_impl.hpp>
 #include <formats/common/value_builder_test.hpp>
 #include <userver/formats/bson.hpp>
 #include <userver/formats/serialize/common_containers.hpp>
@@ -285,6 +289,34 @@ TEST(BsonValueBuilder, Document) {
     UASSERT_THROW(builder.Resize(0), fb::TypeMismatchException);
 }
 
+TEST(BsonValueBuilder, StringViewFieldAccess) {
+    constexpr std::string_view kKey = "a_long_document_field_name";
+    fb::ValueBuilder builder;
+    {
+        const std::string key_with_suffix = std::string{kKey} + "_suffix";
+        const auto key = std::string_view{key_with_suffix}.substr(0, kKey.size());
+        builder[key] = 1;
+        builder[key] = 2;
+        EXPECT_TRUE(builder.HasMember(key));
+    }
+
+    EXPECT_EQ(kKey, builder[kKey].GetPath());
+    const auto value = builder.ExtractValue();
+    EXPECT_EQ(1, value.GetSize());
+    EXPECT_EQ(2, value[kKey].As<int>());
+}
+
+TEST(BsonValueBuilder, StringViewRemove) {
+    fb::ValueBuilder builder(fb::MakeDoc("remove", 1, "keep", 2));
+    constexpr auto kKey = std::string_view{"remove_suffix"}.substr(0, 6);
+    builder.Remove(kKey);
+    builder.Remove(kKey);
+
+    EXPECT_FALSE(builder.HasMember(kKey));
+    EXPECT_TRUE(builder.HasMember("keep"));
+    EXPECT_EQ(1, builder.GetSize());
+}
+
 TEST(BsonValueBuilder, MutateDocument) {
     static const auto kDoc = fb::MakeDoc(
         "arr",
@@ -470,6 +502,41 @@ TEST(BsonValueBuilder, EmplaceNocheckTest) {
     EXPECT_EQ(1, value["field1"].As<int>());
     EXPECT_EQ(2, value["field2"].As<int>());
     EXPECT_EQ(91, value["ffffqwe3"].As<int>());
+}
+
+TEST(BsonValueBuilder, EmplaceNocheckMovesParsedSubtree) {
+    auto subtree = std::make_shared<fb::impl::ValueImpl>(nullptr);
+    const std::weak_ptr<fb::impl::ValueImpl> child = subtree->GetOrInsert("nested");
+    *child.lock() = fb::impl::ValueImpl(42);
+
+    fb::ValueBuilder builder;
+    builder.EmplaceNocheck("object", fb::ValueBuilder(std::move(subtree)));
+
+    EXPECT_FALSE(child.expired());
+    EXPECT_EQ(builder.ExtractValue()["object"]["nested"].As<int>(), 42);
+}
+
+TEST(BsonValueBuilder, EmplaceNocheckCopiesLvalue) {
+    fb::ValueBuilder subtree;
+    subtree["nested"] = 42;
+    fb::ValueBuilder builder;
+    builder.EmplaceNocheck("object", subtree);
+    subtree["nested"] = 43;
+
+    EXPECT_EQ(builder.ExtractValue()["object"]["nested"].As<int>(), 42);
+    EXPECT_EQ(subtree.ExtractValue()["nested"].As<int>(), 43);
+}
+
+TEST(BsonValueBuilder, EmplaceNocheckCopiesSharedSubbuilder) {
+    fb::ValueBuilder source;
+    source["object"]["nested"] = 42;
+    auto subtree = source["object"];
+    fb::ValueBuilder builder;
+    builder.EmplaceNocheck("object", std::move(subtree));
+    source["object"]["nested"] = 43;
+
+    EXPECT_EQ(builder.ExtractValue()["object"]["nested"].As<int>(), 42);
+    EXPECT_EQ(source.ExtractValue()["object"]["nested"].As<int>(), 43);
 }
 
 TEST(BsonValueBuilder, GetPathTest) {

@@ -35,6 +35,11 @@ struct ServiceConfig final {
 
     /// The @ref dynamic_config::Source used to serve RPCs for this service.
     dynamic_config::Source config_source;
+
+    /// Force logging of the service's RPC spans. Trace sampling and USERVER_NO_LOG_SPANS still apply.
+    bool always_log_call_spans{false};
+    /// Enable per-call protobuf arenas for typed RPCs. Disabled by default.
+    bool use_protobuf_arena{false};
 };
 
 /// @brief The type-erased base class for all gRPC service implementations

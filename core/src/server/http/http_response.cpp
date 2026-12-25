@@ -3,6 +3,8 @@
 #include <array>
 #include <charconv>
 #include <limits>
+#include <optional>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -286,6 +288,17 @@ HttpResponse::HeadersMapKeys HttpResponse::GetUserHeaderNames() const {
 }
 
 const std::string& HttpResponse::GetHeader(std::string_view header_name) const {
+    const auto value = TryGetHeader(header_name);
+    return value ? value.value() : impl::kEmptyString;
+}
+
+const std::string& HttpResponse::GetHeader(const USERVER_NAMESPACE::http::headers::PredefinedHeader& header_name
+) const {
+    const auto value = TryGetHeader(header_name);
+    return value ? value.value() : impl::kEmptyString;
+}
+
+utils::OptionalRef<const std::string> HttpResponse::TryGetHeader(std::string_view header_name) const {
     auto it = user_headers_.find(header_name);
     if (it != user_headers_.end()) {
         return it->second;
@@ -294,10 +307,11 @@ const std::string& HttpResponse::GetHeader(std::string_view header_name) const {
     if (it != system_headers_.end()) {
         return it->second;
     }
-    return impl::kEmptyString;
+    return std::nullopt;
 }
 
-const std::string& HttpResponse::GetHeader(const USERVER_NAMESPACE::http::headers::PredefinedHeader& header_name
+utils::OptionalRef<const std::string> HttpResponse::TryGetHeader(
+    const USERVER_NAMESPACE::http::headers::PredefinedHeader& header_name
 ) const {
     auto it = user_headers_.find(header_name);
     if (it != user_headers_.end()) {
@@ -307,7 +321,7 @@ const std::string& HttpResponse::GetHeader(const USERVER_NAMESPACE::http::header
     if (it != system_headers_.end()) {
         return it->second;
     }
-    return impl::kEmptyString;
+    return std::nullopt;
 }
 
 bool HttpResponse::HasHeader(std::string_view header_name) const {
@@ -328,13 +342,19 @@ void HttpResponse::SetHeadersEnd() { headers_end_.Send(); }
 
 bool HttpResponse::WaitForHeadersEnd() { return headers_end_.WaitForEvent(); }
 
-void SetThrottleReason(http::HttpResponse& http_response, std::string log_reason, std::string http_header_reason) {
-    http_response.SetHeader(USERVER_NAMESPACE::http::headers::kXYaTaxiRatelimitedBy, impl::kHostname);
-    http_response.SetHeader(USERVER_NAMESPACE::http::headers::kXYaTaxiRatelimitReason, std::move(http_header_reason));
+void HttpResponse::SetThrottleReason(std::string log_reason, std::string http_header_reason) {
+    if (allow_set_response_ratelimited_by_) {
+        SetHeader(USERVER_NAMESPACE::http::headers::kXYaTaxiRatelimitedBy, impl::kHostname);
+    }
+    SetHeader(USERVER_NAMESPACE::http::headers::kXYaTaxiRatelimitReason, std::move(http_header_reason));
 
     if (auto* span = tracing::Span::CurrentSpanUnchecked()) {
         tracing::SetThrottleReason(*span, std::move(log_reason));
     }
+}
+
+void SetThrottleReason(http::HttpResponse& http_response, std::string log_reason, std::string http_header_reason) {
+    http_response.SetThrottleReason(std::move(log_reason), std::move(http_header_reason));
 }
 
 }  // namespace server::http

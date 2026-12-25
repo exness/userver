@@ -1,7 +1,10 @@
 #include "task_context.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
@@ -18,6 +21,7 @@
 #include <userver/logging/log.hpp>
 #include <userver/logging/stacktrace_cache.hpp>
 #include <userver/utils/assert.hpp>
+#include <userver/utils/fast_scope_guard.hpp>
 #include <userver/utils/underlying_value.hpp>
 
 #include <engine/deadlock_detector.hpp>
@@ -27,8 +31,7 @@
 #include <engine/task/coro_unwinder.hpp>
 #include <engine/task/cxxabi_eh_globals.hpp>
 #include <engine/task/task_processor.hpp>
-
-#include <gdb_autogen/cmd/utask/cmd.hpp>
+#include <engine/task/worker_handoff_scope.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -76,18 +79,24 @@ namespace impl {
 
 namespace {
 
+// A task can realistically accumulate 2^31 unmatched local decrements. Reaching 2^63 is impractical.
+constexpr bool kUseLocalReferences = sizeof(std::size_t) >= sizeof(std::uint64_t);
+
+// Start halfway through the range so the reserve can grow or shrink over the task's lifetime.
+constexpr std::size_t kInitialLocalReferenceReserve = (std::numeric_limits<std::size_t>::max() / 2) + 1;
+
 auto ReadableTaskId(const TaskContext* task) noexcept { return logging::HexShort(task ? task->GetTaskId() : 0); }
 
-class CurrentTaskScope final {
+class CurrentCoroutineScope final {
 public:
-    explicit CurrentTaskScope(TaskContext& context, EhGlobals& eh_store)
+    explicit CurrentCoroutineScope(TaskContext& context, EhGlobals& eh_store)
         : eh_store_(eh_store)
     {
         current_task::SetCurrentTaskContext(&context);
         ExchangeEhGlobals(eh_store_);
     }
 
-    ~CurrentTaskScope() {
+    ~CurrentCoroutineScope() {
         ExchangeEhGlobals(eh_store_);
         current_task::SetCurrentTaskContext(nullptr);
     }
@@ -98,6 +107,15 @@ private:
 
 constexpr SleepState MakeNextEpochSleepState(SleepState current) {
     return {SleepFlags::kNone, Epoch{utils::UnderlyingValue(current.epoch) + 1}};
+}
+
+[[noreturn]] void AbortWithCurrentException(std::string_view prefix) noexcept {
+    try {
+        const auto details = boost::current_exception_diagnostic_information();
+        utils::AbortWithStacktrace(fmt::format("{}: {}", prefix, details));
+    } catch (...) {
+        utils::AbortWithStacktrace(prefix);
+    }
 }
 
 }  // namespace
@@ -121,9 +139,9 @@ TaskContext::TaskContext(
       task_processor_(task_processor),
       task_counter_token_(task_processor_.GetTaskCounter()),
       is_critical_(importance == Task::Importance::kCritical),
-      payload_(&payload),
+      cancel_deadline_(deadline),
       finish_awaiters_(wait_type),
-      cancel_deadline_(deadline)
+      payload_(&payload)
 {
     UASSERT(payload_);
 
@@ -133,14 +151,12 @@ TaskContext::TaskContext(
         local_storage_->InheritFrom(*current_task_context->local_storage_, inherited_variables_priority);
     }
 
-    task_processor_.HookTaskCreate(*this);
     LOG_TRACE()
         << "task with task_id=" << ReadableTaskId(current_task::GetCurrentTaskContextUnchecked())
         << " created task with task_id=" << ReadableTaskId(this) << logging::LogExtra::Stacktrace();
 }
 
 TaskContext::~TaskContext() noexcept {
-    task_processor_.HookTaskDestroy(*this);
     LOG_TRACE() << "Task with task_id=" << ReadableTaskId(this) << " stopped" << logging::LogExtra::Stacktrace();
     UASSERT(magic_ == kMagic);
 
@@ -157,7 +173,7 @@ utils::impl::WrappedCallBase& TaskContext::GetPayload() noexcept {
 
 bool TaskContext::IsCurrent() const noexcept { return this == current_task::GetCurrentTaskContextUnchecked(); }
 
-bool TaskContext::IsCritical() const {
+bool TaskContext::IsCritical() const noexcept {
     // running tasks must not be susceptible to overload
     // e.g. we might need to run coroutine to cancel it
     return WasStartedAsCritical() || coro_;
@@ -196,12 +212,18 @@ FutureStatus TaskContext::WaitUntil(Deadline deadline) const noexcept {
     }
 }
 
-void TaskContext::DoStep(boost::intrusive_ptr<TaskContext>&& self) {
-    UASSERT(self == this);
-
-    if (IsFinished()) {
-        return;
+void TaskContext::Start() noexcept {
+    if (ClaimWakeup(WakeupSource::kBootstrap, Epoch{0})) {
+        // Acquire the coroutine's reserve together with the initial queue reference.
+        local_references_ = kInitialLocalReferenceReserve;
+        AddReferences(local_references_ + 1);
+        task_processor_.Schedule(boost::intrusive_ptr<TaskContext>{this, /*add_ref=*/false});
     }
+}
+
+void TaskContext::DoStep(boost::intrusive_ptr<TaskContext>&& self) noexcept {
+    UASSERT(self == this);
+    UASSERT(!IsFinished());
 
     if (!coro_) {
         try {
@@ -210,19 +232,18 @@ void TaskContext::DoStep(boost::intrusive_ptr<TaskContext>&& self) {
             // Seems we're out of memory
             ResetPayload();
             cancellation_reason_ = TaskCancellationReason::kOOM;
-            GetTaskProcessor().GetTaskCounter().AccountTaskCancel();
-            SetState(TaskBase::State::kCancelled);
-            finish_awaiters_->SetSignalAndNotifyAll();
-            throw;
+            pending_final_state_ = Task::State::kCancelled;
+            FinishTask(std::move(self));
+            return;
         }
 
-        ArmCancellationTimer();
+        PrepareTaskForFirstRun();
     }
 
-    // eh_globals is replaced in task scope, we must proxy the exception
+    // Report the failure after CurrentCoroutineScope restores the worker's exception state.
     std::exception_ptr uncaught;
     {
-        const CurrentTaskScope current_task_scope(*this, eh_globals_);
+        const CurrentCoroutineScope current_coroutine_scope(*this, eh_globals_);
         try {
             SetState(Task::State::kRunning);
             auto& coro_ref = *coro_;
@@ -233,67 +254,104 @@ void TaskContext::DoStep(boost::intrusive_ptr<TaskContext>&& self) {
     }
 
     if (uncaught) {
-        std::rethrow_exception(uncaught);
+        try {
+            std::rethrow_exception(uncaught);
+        } catch (...) {
+            AbortWithCurrentException("An exception escaped from the task coroutine");
+        }
     }
 
     switch (yield_reason_) {
-        case YieldReason::kTaskComplete: {
-            std::move(coro_).ReturnToPool();
-            const auto new_state = pending_final_state_;
-            if (cancellation_reason_.load(std::memory_order_relaxed) != TaskCancellationReason::kNone) {
-                GetTaskProcessor().GetTaskCounter().AccountTaskCancel();
-            }
-            SetState(new_state);
-            deadline_timer_.Finalize();
-            finish_awaiters_->SetSignalAndNotifyAll();
-        } break;
-
-        case YieldReason::kTaskWaiting:
-            SetState(Task::State::kSuspended);
-            {
-                SleepState::Flags new_flags = SleepFlags::kSleeping;
-                if (!IsCancellable()) {
-                    new_flags |= SleepFlags::kNonCancellable;
-                }
-
-                // Synchronization point for relaxed SetState()
-                auto prev_sleep_state = sleep_state_.FetchOrFlags<std::memory_order_seq_cst>(new_flags);
-
-                UASSERT(!(prev_sleep_state.flags & SleepFlags::kSleeping));
-                if (new_flags & SleepFlags::kNonCancellable) {
-                    prev_sleep_state.flags.Clear({SleepFlags::kWakeupByCancelRequest, SleepFlags::kNonCancellable});
-                }
-
-                if (prev_sleep_state.flags) {
-                    Schedule(std::move(self));
-                } else if (!(new_flags & SleepFlags::kNonCancellable) &&
-                           cancellation_reason_.load() != TaskCancellationReason::kNone) [[unlikely]]
-                {
-                    // cancellation_reason_ is the source of truth. The edge-triggered cancellation in sleep_state_
-                    // may have been erased by Sleep() while advancing the epoch.
-                    //
-                    // If RequestCancel() already did its seq_cst sleep_state_ wakeup before FetchOrFlags() above,
-                    // then this seq_cst load observes its prior cancellation_reason_ write.
-                    // Otherwise RequestCancel() runs wakeup after FetchOrFlags(), observes kSleeping,
-                    // and schedules the task itself.
-                    Wakeup(std::move(self), WakeupSource::kCancelRequest, prev_sleep_state.epoch);
-                }
-            }
+        case YieldReason::kTaskComplete:
+            FinishTask(std::move(self));
             break;
-
+        case YieldReason::kTaskWaiting:
+            FinishSuspending(std::move(self));
+            break;
         case YieldReason::kNone:
-            UINVARIANT(false, "invalid yield reason");
+            utils::AbortWithStacktrace("invalid yield reason");
     }
 }
 
-void TaskContext::RequestCancel(TaskCancellationReason reason) {
+void TaskContext::PrepareTaskForFirstRun() noexcept {
+    // A wakeup before Start() can enqueue the task with just the worker's reference.
+    if (local_references_ == 0) {
+        AddReferences(kInitialLocalReferenceReserve);
+        local_references_ = kInitialLocalReferenceReserve;
+    }
+
+    task_processor_.PrepareTaskForFirstRun(*this);
+    ArmCancellationTimer();
+}
+
+void TaskContext::FinishTask(boost::intrusive_ptr<TaskContext>&& self) noexcept {
+    std::move(coro_).ReturnToPool();
+    UASSERT(pending_final_state_ != Task::State::kInvalid);
+    if (cancellation_reason_.load(std::memory_order_relaxed) != TaskCancellationReason::kNone) {
+        task_processor_.GetTaskCounter().AccountTaskCancel();
+    }
+    SetState(pending_final_state_);
+    deadline_timer_.Finalize();
+    {
+        const WorkerHandoffScope handoff_scope;
+        finish_awaiters_->SetSignalAndNotifyAll();
+    }
+
+    const auto unused = std::exchange(local_references_, 0);
+    ReleaseReferences(self.detach(), unused + 1);
+}
+
+void TaskContext::FinishSuspending(boost::intrusive_ptr<TaskContext>&& self) noexcept {
+    SetState(Task::State::kSuspended);
+    SleepState::Flags new_flags = SleepFlags::kSleeping;
+    if (!IsCancellable()) {
+        new_flags |= SleepFlags::kNonCancellable;
+    } else if (!sleep_state_.Load<std::memory_order_seq_cst>().flags && IsCancelRequested()) {
+        // If Sleep's relaxed epoch reset cleared the cancel flag, RequestCancel's fetch_or precedes the reset
+        // in the modification order of sleep_state_. The reset is sequenced before this load, so write-read coherence
+        // requires it to read the reset or a later write (https://timsong-cpp.github.io/cppwp/n4861/intro.races#18).
+        // The fetch_or is therefore coherence-ordered before the load. Both are seq_cst, so the total SC order
+        // preserves that edge (https://timsong-cpp.github.io/cppwp/n4861/atomics.order#3).
+        // CAS(cancellation_reason_) -> fetch_or(sleep_state_) -> load(sleep_state_) -> load(cancellation_reason_)
+        // The outer edges follow from program order, so IsCancelRequested observes the recorded reason.
+        // A cancellation after the reset either leaves a flag for FetchOrFlags or wakes the suspended task.
+        new_flags |= SleepFlags::kWakeupByCancelRequest;
+    }
+
+    if constexpr (kUseLocalReferences) {
+        // Return this worker's reference to the reserve before another worker can resume the task.
+        ReleaseLocalReference(std::move(self));
+    }
+
+    // After we publish kSleeping, another worker may immediately start the next step.
+    auto prev_sleep_state = sleep_state_.FetchOrFlags<std::memory_order_seq_cst>(new_flags);
+
+    UASSERT(!(prev_sleep_state.flags & SleepFlags::kSleeping));
+    if (new_flags & SleepFlags::kNonCancellable) {
+        prev_sleep_state.flags.Clear({SleepFlags::kWakeupByCancelRequest, SleepFlags::kNonCancellable});
+    }
+
+    if (prev_sleep_state.flags || (new_flags & SleepFlags::kWakeupByCancelRequest)) {
+        // A wakeup is already pending (e.g. the task woke itself), so this worker owns the rerun.
+        const WorkerHandoffScope handoff_scope;
+        if constexpr (kUseLocalReferences) {
+            task_processor_.Schedule(AcquireLocalReference());
+        } else {
+            task_processor_.Schedule(std::move(self));
+        }
+    }
+}
+
+bool TaskContext::RequestCancel(TaskCancellationReason reason) noexcept {
     auto expected = TaskCancellationReason::kNone;
     if (cancellation_reason_.compare_exchange_strong(expected, reason)) {
         LOG_TRACE()
             << "task with task_id=" << ReadableTaskId(current_task::GetCurrentTaskContextUnchecked())
             << " cancelled task with task_id=" << ReadableTaskId(this) << logging::LogExtra::Stacktrace();
         Wakeup(boost::intrusive_ptr<TaskContext>{this}, WakeupSource::kCancelRequest, NoEpoch{});
+        return true;
     }
+    return false;
 }
 
 bool TaskContext::IsCancellable() const noexcept { return is_cancellable_; }
@@ -328,9 +386,8 @@ TaskContext::WakeupSource TaskContext::Sleep(WeakAwaitable& awaitable, Deadline 
     const auto new_sleep_state = MakeNextEpochSleepState(sleep_state_.Load<std::memory_order_relaxed>());
     sleep_state_.Store<std::memory_order_relaxed>(new_sleep_state);
 
-    // Fast path for already visible cancellation; missed cancellations are recovered in DoStep.
     if (ShouldCancel()) {
-        return TaskContext::WakeupSource::kCancelRequest;
+        return WakeupSource::kCancelRequest;
     }
 
     const auto sleep_epoch = new_sleep_state.epoch;
@@ -339,6 +396,7 @@ TaskContext::WakeupSource TaskContext::Sleep(WeakAwaitable& awaitable, Deadline 
     auto self = AsAwaiterPtr();
     awaitable.TryAppendAwaiter(self, awaiter_context);
     if (self != nullptr) {
+        ReleaseLocalAwaiter(std::move(self));
         return WakeupSource::kNotify;
     }
 
@@ -363,7 +421,7 @@ TaskContext::WakeupSource TaskContext::Sleep(WeakAwaitable& awaitable, Deadline 
     if (has_deadline) {
         ArmCancellationTimer();
     }
-    awaitable.RemoveAwaiter(*this, awaiter_context);
+    ReleaseLocalAwaiter(awaitable.RemoveAwaiter(*this, awaiter_context));
 
     const auto sleep_flags = sleep_state_.Load<std::memory_order_acquire>().flags;
     return GetPrimaryWakeupSource(sleep_flags);
@@ -375,7 +433,7 @@ void TaskContext::ArmDeadlineTimer(Deadline deadline, Epoch sleep_epoch) {
         deadline_timer_.RestartWakeup(deadline, sleep_epoch);
     } else {
         deadline_timer_.StartWakeup(
-            boost::intrusive_ptr{this},
+            AcquireLocalReference(),
             task_processor_.EventThreadPool().NextTimerThread(),
             deadline,
             sleep_epoch
@@ -383,26 +441,30 @@ void TaskContext::ArmDeadlineTimer(Deadline deadline, Epoch sleep_epoch) {
     }
 }
 
-void TaskContext::ArmCancellationTimer() {
+void TaskContext::ArmCancellationTimer() noexcept {
     if (!cancel_deadline_.IsReachable()) {
         return;
     }
 
-    if (deadline_timer_.WasStarted()) {
-        deadline_timer_.RestartCancel(cancel_deadline_);
-    } else {
-        deadline_timer_.StartCancel(
-            boost::intrusive_ptr{this},
-            task_processor_.EventThreadPool().NextTimerThread(),
-            cancel_deadline_
-        );
+    try {
+        if (deadline_timer_.WasStarted()) {
+            deadline_timer_.RestartCancel(cancel_deadline_);
+        } else {
+            deadline_timer_.StartCancel(
+                AcquireLocalReference(),
+                task_processor_.EventThreadPool().NextTimerThread(),
+                cancel_deadline_
+            );
+        }
+    } catch (...) {
+        LOG_ERROR() << "Failed to arm the cancellation timer, cancelling the task";
+        RequestCancel(TaskCancellationReason::kDeadline);
     }
 }
 
 bool TaskContext::ShouldSchedule(SleepState::Flags prev_flags, WakeupSource source) noexcept {
-    /* ShouldSchedule() returns true only for the first Wakeup(). All Wakeup()s
-     * are serialized due to seq_cst modifications of sleep_state_.
-     */
+    // The seq_cst updates to sleep_state_ elect a single wakeup per sleep. Only the next Sleep clears its flags.
+    // After completion, kSleeping is either clear or still paired with the wakeup source that ran the last step.
 
     if (!(prev_flags & SleepFlags::kSleeping)) {
         return false;
@@ -464,19 +526,15 @@ std::optional<SleepState> TaskContext::SetSleepStateWakeupSourceForEpoch(WakeupS
     }
 }
 
+bool TaskContext::ClaimWakeup(WakeupSource source, Epoch epoch) noexcept {
+    const auto previous = SetSleepStateWakeupSourceForEpoch(source, epoch);
+    return previous && ShouldSchedule(previous->flags, source);
+}
+
 void TaskContext::Wakeup(boost::intrusive_ptr<TaskContext>&& self, WakeupSource source, Epoch epoch) noexcept {
     UASSERT(self);
-    if (self->IsFinished()) {
-        return;
-    }
-
-    const auto prev_sleep_state = self->SetSleepStateWakeupSourceForEpoch(source, epoch);
-    if (!prev_sleep_state.has_value()) {
-        return;
-    }
-
-    if (ShouldSchedule(prev_sleep_state->flags, source)) {
-        Schedule(std::move(self));
+    if (self->ClaimWakeup(source, epoch)) {
+        self->task_processor_.Schedule(std::move(self));
     }
 }
 
@@ -485,23 +543,40 @@ void TaskContext::Wakeup(boost::intrusive_ptr<TaskContext>&& self, WakeupSource 
     UASSERT(source != WakeupSource::kDeadlineTimer);
     UASSERT(source != WakeupSource::kBootstrap);
 
-    if (self->IsFinished()) {
-        return;
-    }
-
-    // Set flag regardless of kSleeping - missing kSleeping usually means one of the following:
-    // * the task is somewhere between Sleep() and setting kSleeping in DoStep().
-    // * the task is already awaken, but DisableWakeups() is not yet finished (and not all timers/watchers are stopped).
+    // Record early wakeups even before FinishSuspending publishes kSleeping.
     const auto
         prev_sleep_state = self->sleep_state_.FetchOrFlags<std::memory_order_seq_cst>(static_cast<SleepFlags>(source));
     if (ShouldSchedule(prev_sleep_state.flags, source)) {
-        Schedule(std::move(self));
+        self->task_processor_.Schedule(std::move(self));
     }
 }
 
 AwaiterPtr TaskContext::AsAwaiterPtr() noexcept {
-    intrusive_ptr_add_ref(this);
-    return AwaiterPtr{this};
+    UASSERT(IsCurrent());
+    return AwaiterPtr{AcquireLocalReference().detach()};
+}
+
+void TaskContext::ReleaseLocalAwaiter(AwaiterPtr self) noexcept {
+    if (const auto* awaiter = self.release()) {
+        UASSERT(awaiter == this);
+        ReleaseLocalReference(boost::intrusive_ptr{this, /*add_ref=*/false});
+    }
+}
+
+boost::intrusive_ptr<TaskContext> TaskContext::AcquireLocalReference() noexcept {
+    if constexpr (kUseLocalReferences) {
+        --local_references_;
+        return boost::intrusive_ptr{this, /*add_ref=*/false};
+    } else {
+        return boost::intrusive_ptr{this};
+    }
+}
+
+void TaskContext::ReleaseLocalReference(boost::intrusive_ptr<TaskContext> self) noexcept {
+    UASSERT(self);
+    if constexpr (kUseLocalReferences) {
+        ++self.detach()->local_references_;
+    }
 }
 
 class TaskContext::YieldReasonGuard {
@@ -582,16 +657,11 @@ void TaskContext::CoroFunc(TaskPipe& task_pipe) {
                     // Awaitable::GetErrorResult() even when the owning
                     // task is destroyed (and payload_ is reset to nullptr).
                     context->exception_ = context->payload_->GetException();
-                    UASSERT(context->pending_final_state_ == Task::State::kCompleted);
+                    context->pending_final_state_ = Task::State::kCompleted;
                 } catch (const CoroUnwinder&) {
                     context->pending_final_state_ = Task::State::kCancelled;
                 } catch (...) {
-                    utils::AbortWithStacktrace(
-                        "An exception that is not derived from std::exception has been "
-                        "thrown: " +
-                        boost::current_exception_diagnostic_information() +
-                        " Such exceptions are not supported by userver."
-                    );
+                    AbortWithCurrentException("A task threw an unsupported exception not derived from std::exception");
                 }
             }
         }
@@ -661,29 +731,7 @@ TaskContext::WakeupSource TaskContext::GetPrimaryWakeupSource(SleepState::Flags 
     UINVARIANT(false, fmt::format("Cannot find valid wakeup source for {}", sleep_flags.GetValue()));
 }
 
-bool TaskContext::WasStartedAsCritical() const { return is_critical_; }
-
-void TaskContext::SetState(Task::State new_state) noexcept {
-    // 'release', because if someone detects kCompleted or kCancelled by running
-    // in a loop, they should acquire the task's results.
-    state_.store(new_state, std::memory_order_release);
-}
-
-void TaskContext::Schedule(boost::intrusive_ptr<TaskContext>&& self) noexcept {
-    UASSERT(self);
-    UASSERT(self->state_ != Task::State::kQueued);
-    self->SetState(Task::State::kQueued);
-    auto& task_processor = self->task_processor_;
-    try {
-        task_processor.Schedule(std::move(self));
-    } catch (...) {
-        // We cannot just refuse to run the task because of the lifetime guarantees for tasks and their data.
-        utils::AbortWithStacktrace(
-            "Unexpected exception from Schedule: " + boost::current_exception_diagnostic_information()
-        );
-    }
-    // NOTE: may be executed at this point
-}
+bool TaskContext::WasStartedAsCritical() const noexcept { return is_critical_; }
 
 void TaskContext::ResetPayload() noexcept {
     if (!payload_) {

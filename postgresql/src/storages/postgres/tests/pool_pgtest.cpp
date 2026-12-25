@@ -1,8 +1,13 @@
 #include <storages/postgres/tests/util_pgtest.hpp>
 
+#include <chrono>
+#include <cstddef>
+#include <vector>
+
 #include <userver/utest/utest.hpp>
 
 #include <userver/engine/async.hpp>
+#include <userver/engine/deadline.hpp>
 #include <userver/engine/mutex.hpp>
 #include <userver/engine/sleep.hpp>
 
@@ -25,6 +30,8 @@ namespace storages::postgres::detail {
 class ConnectionPoolTestHelper final {
 public:
     static void MaintainConnections(ConnectionPool& pool) { pool.MaintainConnections(); }
+
+    static void StopMaintainTask(ConnectionPool& pool) { pool.StopMaintainTask(); }
 
     static std::size_t GetCancelLimit(ConnectionPool& pool) { return pool.cancel_limit_.GetMaxSizeApprox(); }
 };
@@ -103,28 +110,16 @@ void WaitForPoolSize(const std::shared_ptr<pg::detail::ConnectionPool>& pool, st
     FAIL() << "Timed out waiting for pool size " << expected_size;
 }
 
-pg::Rate TriggerCleanupWithExpiredInheritedDeadline(const std::shared_ptr<pg::detail::ConnectionPool>& pool) {
-    // Start a transaction and leave it in an "invalid" state
-    {
-        pg::Transaction trx{pg::detail::ConnectionPtr(nullptr)};
-        UEXPECT_NO_THROW(trx = pool->Begin({})) << "Start transaction in a pool";
-        UEXPECT_THROW(trx.Execute("select pg_sleep(1)"), pg::QueryCancelled) << "Fail statement on timeout";
-
-        // Set the deadline for the current task.
-        // It is important to do this right before commit (returning the connection to the pool),
-        // to verify the deadline's effect specifically on the cleanup process
-        server::request::TaskInheritedData inherited_data{};
-        inherited_data.deadline = engine::Deadline::Passed();
-        server::request::kTaskInheritedData.Set(std::move(inherited_data));
-        EXPECT_ANY_THROW(trx.Commit()) << "Connection is left in an unusable state";
+void WaitForFailedConnectionAttempts(const pg::detail::ConnectionPool& pool, std::size_t expected_attempts) {
+    constexpr auto kStep = std::chrono::milliseconds{20};
+    const auto deadline = engine::Deadline::FromDuration(utest::kMaxTestWaitTime);
+    while (!deadline.IsReached()) {
+        const auto& stats = pool.GetStatistics().connection;
+        if (stats.active == 0 && stats.error_total.Load() >= expected_attempts) {
+            return;
+        }
+        engine::SleepFor(kStep);
     }
-
-    // Wait for the connection to be returned to the pool
-    WaitCleanupFinished(pool);
-
-    // Reset the task deadline just in case
-    server::request::kTaskInheritedData.Erase();
-    return pool->GetStatistics().connection.error_total.Load();
 }
 
 }  // namespace
@@ -313,6 +308,7 @@ UTEST_P(PostgrePool, PoolInitialSizeExceedMaxSize) {
 }
 
 UTEST_P(PostgrePool, PoolServerUnavailable) {
+    constexpr auto kExpectedAttempts = 2;
     std::shared_ptr<pg::detail::ConnectionPool> pool;
     UASSERT_NO_THROW(
         pool = pg::detail::ConnectionPool::Create(
@@ -332,11 +328,16 @@ UTEST_P(PostgrePool, PoolServerUnavailable) {
             std::make_shared<utils::statistics::MetricsStorage>()
         )
     );
+    // Count only the warm-up attempt and the attempt started by Acquire.
+    pg::detail::ConnectionPoolTestHelper::StopMaintainTask(*pool);
     UEXPECT_THROW(const pg::detail::ConnectionPtr conn = pool->Acquire(MakeDeadline()), pg::PoolError) << "Empty pool";
-    const auto& stats = pool->GetStatistics();
-    EXPECT_EQ(stats.connection.open_total.Load(), 2);
-    EXPECT_EQ(0, stats.connection.active);
-    EXPECT_EQ(stats.connection.error_total.Load(), 2);
+
+    WaitForFailedConnectionAttempts(*pool, kExpectedAttempts);
+
+    const auto& stats = pool->GetStatistics().connection;
+    EXPECT_EQ(stats.open_total.Load(), kExpectedAttempts);
+    EXPECT_EQ(stats.active, 0);
+    EXPECT_EQ(stats.error_total.Load(), kExpectedAttempts);
 }
 
 UTEST_P(PostgrePool, PoolTransaction) {
@@ -579,6 +580,45 @@ UTEST_P(PostgrePool, KeepsIdleDropLimitWithinMaxSize) {
     EXPECT_EQ(pool->GetStatistics().connection.active, kPoolSize - 1);
 }
 
+UTEST_F(PostgreSQLBase, MaintenanceRefillsOutdatedPool) {
+    constexpr std::size_t kPoolSize = 4;
+    auto pool = pg::detail::ConnectionPool::Create(
+        GetDsnFromEnv(),
+        nullptr,
+        GetTaskProcessor(),
+        "",
+        pg::InitMode::kSync,
+        {kPoolSize, kPoolSize, 10},
+        kCachePreparedStatements,
+        {},
+        GetTestCmdCtls(),
+        {},
+        {},
+        {},
+        dynamic_config::GetDefaultSource(),
+        std::make_shared<utils::statistics::MetricsStorage>()
+    );
+
+    // Enabling a TTL invalidates all connections created with the old settings.
+    auto new_settings = kCachePreparedStatements;
+    new_settings.max_ttl = std::chrono::seconds{30};
+    pool->SetConnectionSettings(new_settings);
+    pg::detail::ConnectionPoolTestHelper::MaintainConnections(*pool);
+
+    // No requests or additional maintenance passes should be needed to refill.
+    WaitForPoolSize(pool, 2 * kPoolSize);
+    ASSERT_EQ(pool->GetStatistics().connection.drop_total.Load().value, kPoolSize);
+
+    std::vector<pg::detail::ConnectionPtr> connections;
+    for (std::size_t i = 0; i < kPoolSize; ++i) {
+        connections.push_back(pool->Acquire(MakeDeadline()));
+    }
+    EXPECT_EQ(pool->GetStatistics().connection.open_total.Load().value, 2 * kPoolSize);
+    for (auto& connection : connections) {
+        CheckConnection(std::move(connection));
+    }
+}
+
 UTEST_P(PostgrePool, ConnectionCleanup) {
     auto pool = pg::detail::ConnectionPool::Create(
         GetDsnFromEnv(),
@@ -607,6 +647,7 @@ UTEST_P(PostgrePool, ConnectionCleanup) {
         EXPECT_EQ(1, stats.connection.active);
         EXPECT_EQ(stats.connection.error_total.Load(), 0);
     }
+    WaitForPoolSize(pool, 1);
     {
         pg::Transaction trx{pg::detail::ConnectionPtr(nullptr)};
         UEXPECT_NO_THROW(trx = pool->Begin({})) << "Start transaction in a pool";
@@ -628,21 +669,24 @@ UTEST_P(PostgrePool, ConnectionCleanup) {
     }
 }
 
-UTEST_P(PostgrePool, CleanupTaskUseBackgroundFlagAffectsInheritedDeadlinePropagation) {
-    if (GetParam() != pg::InitMode::kSync) {
-        return;
-    }
+UTEST_F(PostgreSQLBase, PoolCleansUpConnectionAfterRequestDeadline) {
+    const auto pool = CreateCleanupPool(GetDsnFromEnv(), GetTaskProcessor(), pg::InitMode::kSync, kTestCmdCtl);
+    {
+        const auto conn = pool->Acquire(MakeDeadline());
+        conn->Execute("CREATE TEMP TABLE cleanup_test (value INTEGER)");
 
-    // statement_timeout must be shorter than network_timeout so pg_sleep hits
-    // QueryCancelled (server-side) rather than ConnectionTimeoutError (client).
-    auto background_pool = CreateCleanupPool(
-        GetDsnFromEnv(),
-        GetTaskProcessor(),
-        GetParam(),
-        pg::CommandControl{utest::kMaxTestWaitTime, std::chrono::milliseconds{10}}
-    );
-    const auto background_behavior_errors = TriggerCleanupWithExpiredInheritedDeadline(background_pool);
-    EXPECT_EQ(background_behavior_errors, 0) << "Background cleanup task should not inherit expired request deadline";
+        // Leave the transaction open so that the pool has to roll it back.
+        conn->Begin({}, pg::detail::SteadyClock::now());
+        conn->Execute("INSERT INTO cleanup_test VALUES (1)");
+
+        server::request::TaskInheritedData inherited_data{};
+        inherited_data.deadline = engine::Deadline::Passed();
+        server::request::kTaskInheritedData.Set(std::move(inherited_data));
+    }
+    server::request::kTaskInheritedData.Erase();
+
+    const auto conn = pool->Acquire(MakeDeadline());
+    EXPECT_TRUE(conn->Execute("SELECT value FROM pg_temp.cleanup_test").IsEmpty());
 }
 
 UTEST_P(PostgrePool, QueryCancel) {
@@ -656,7 +700,7 @@ UTEST_P(PostgrePool, QueryCancel) {
         kCachePreparedStatements,
         {},
         storages::postgres::DefaultCommandControls(
-            pg::CommandControl{std::chrono::milliseconds{100}, std::chrono::milliseconds{10}},
+            pg::CommandControl{utest::kMaxTestWaitTime, std::chrono::milliseconds{10}},
             {},
             {}
         ),
@@ -666,9 +710,10 @@ UTEST_P(PostgrePool, QueryCancel) {
         dynamic_config::GetDefaultSource(),
         std::make_shared<utils::statistics::MetricsStorage>()
     );
+    WaitForPoolSize(pool, 1);
     {
         pg::Transaction trx{pg::detail::ConnectionPtr(nullptr)};
-        UEXPECT_NO_THROW(trx = pool->Begin({})) << "Start transaction in a pool";
+        UASSERT_NO_THROW(trx = pool->Begin({})) << "Start transaction in a pool";
 
         UEXPECT_THROW(trx.Execute("select pg_sleep(1)"), pg::QueryCancelled) << "Fail statement on timeout";
         UEXPECT_THROW(trx.Commit(), pg::RuntimeError) << "Connection is left in a usable state";
@@ -957,6 +1002,53 @@ UTEST_P(PostgrePool, ForQueryQueueBeingNonTransactional) {
         pool->Acquire(MakeDeadline())
             ->Execute("SELECT id FROM qq_non_transactional_test")
             .AsContainer<std::vector<int>>();
+    ASSERT_EQ(inserted_values.size(), 1);
+    EXPECT_EQ(inserted_values.front(), 1);
+}
+
+UTEST_P(PostgrePool, QueryQueueFailedCollectReleasesPoolSlotSynchronously) {
+    if (GetParam() != pg::InitMode::kSync) {
+        return;
+    }
+
+    auto pool = pg::detail::ConnectionPool::Create(
+        GetDsnFromEnv(),
+        nullptr,
+        GetTaskProcessor(),
+        "",
+        GetParam(),
+        {1, 1, 10},
+        kCachePreparedStatements,
+        {},
+        GetTestCmdCtls(),
+        {},
+        {},
+        {},
+        dynamic_config::GetDefaultSource(),
+        std::make_shared<utils::statistics::MetricsStorage>()
+    );
+
+    constexpr pg::CommandControl kDefaultCC{utest::kMaxTestWaitTime, utest::kMaxTestWaitTime};
+
+    auto conn = pool->Acquire(MakeDeadline());
+    conn->Execute("CREATE TEMP TABLE qq_sync_release_test(id INT PRIMARY KEY)");
+
+    {
+        pg::QueryQueue query_queue{kDefaultCC, std::move(conn)};
+        query_queue.Push(kDefaultCC, "SELECT $1/$2", 1, 0);
+        query_queue.Push(kDefaultCC, "INSERT INTO qq_sync_release_test(id) VALUES($1)", 1);
+
+        std::vector<pg::ResultSet> result{};
+        EXPECT_ANY_THROW(result = query_queue.Collect(kDefaultCC.network_timeout_ms));
+    }
+
+    EXPECT_EQ(pool->GetStatistics().connection.used, 0)
+        << "QueryQueue::Collect must reset the connection before returning it to the pool. "
+           "Otherwise Release() schedules async pg_cleanup and keeps connection.used > 0 until "
+           "background cleanup finishes, which races with the next Acquire().";
+
+    const auto inserted_values =
+        pool->Acquire(MakeDeadline())->Execute("SELECT id FROM qq_sync_release_test").AsContainer<std::vector<int>>();
     ASSERT_EQ(inserted_values.size(), 1);
     EXPECT_EQ(inserted_values.front(), 1);
 }

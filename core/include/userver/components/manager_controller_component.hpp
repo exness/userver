@@ -7,7 +7,7 @@
 #include <userver/components/raw_component_base.hpp>
 #include <userver/dynamic_config/snapshot.hpp>
 #include <userver/engine/task/task_processor_fwd.hpp>
-#include <userver/utils/statistics/entry.hpp>
+#include <userver/utils/statistics/fwd.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -43,6 +43,7 @@ class Manager;
 /// default_task_processor | name of the default task processor to use in components | main-task-processor
 /// fs_task_processor | name of the blocking task processor to use in components | fs-task-processor
 /// task_processors.*NAME*.*OPTIONS* | dictionary of task processors to create and their options. See description below | -
+/// default_task_processor_settings | task processor options used when individual options are absent; nested options are merged with individual values taking precedence | {}
 /// mlock_debug_info | whether to mlock(2) process debug info to prevent major page faults on unwinding | true
 /// disable_phdr_cache | whether to disable caching of phdr_info objects. Usable if rebuilding with cmake variable USERVER_DISABLE_PHDR_CACHE is off limits, and has the same effect | false
 /// static_config_validation.validate_all_components | whether to validate static config according to schema; should be `true` for all new services | true
@@ -61,6 +62,8 @@ class Manager;
 /// thread_name | set OS thread name to this value | Part of the task_processor name before the first '-' symbol with '-worker' appended; for example 'fs-worker' or 'main-worker'
 /// worker_threads | threads count for the task processor | -
 /// os-scheduling | OS scheduling mode for the task processor threads. 'idle' sets the lowest priority. 'low-priority' sets the priority below 'normal' but higher than 'idle'. | normal
+/// completion-handoff-max-streak | Maximum number of consecutive handoffs per worker, including completion and scoped handoffs. At the limit, the next handoff candidate goes directly to the regular queue. Set to `0` to disable all handoffs. | 3
+/// enable-handoff-scope | Set to `false` to disable scoped handoffs. Handoffs on task completion remain subject to `completion-handoff-max-streak`. | true
 /// spinning-iterations | tunes the number of spin-wait iterations in case of an empty task queue before threads go to sleep | 1000
 /// task-processor-queue | Task queue mode for the task processor. `global-task-queue` default task queue. `work-stealing-task-queue` experimental with potentially better scalability than `global-task-queue`. 'pull-pin-task-queue' - experimental queue where each task gets pinned to a thread-specific queue and is executed only in that thread. See also @ref engine::TaskQueueType | global-task-queue
 /// task-trace | optional dictionary of tracing options | empty (disabled)

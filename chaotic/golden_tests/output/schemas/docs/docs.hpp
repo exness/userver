@@ -41,6 +41,10 @@ Circle Parse(
     USERVER_NAMESPACE::yaml_config::Value json,
     USERVER_NAMESPACE::formats::parse::To<Circle>);
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<Circle>);
+
 Circle FromJsonString(
     std::string_view json,
     USERVER_NAMESPACE::formats::parse::To<Circle>);
@@ -84,6 +88,10 @@ Object Parse(
     USERVER_NAMESPACE::yaml_config::Value json,
     USERVER_NAMESPACE::formats::parse::To<Object>);
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<Object>);
+
 Object FromJsonString(
     std::string_view json,
     USERVER_NAMESPACE::formats::parse::To<Object>);
@@ -120,6 +128,10 @@ ObjectCpp Parse(
     USERVER_NAMESPACE::yaml_config::Value json,
     USERVER_NAMESPACE::formats::parse::To<ObjectCpp>);
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<ObjectCpp>);
+
 ObjectCpp FromJsonString(
     std::string_view json,
     USERVER_NAMESPACE::formats::parse::To<ObjectCpp>);
@@ -142,7 +154,7 @@ using PetCount = std::int64_t;
 static constexpr auto kPetCountSizeMinimum = 0;
 using PetCountSize = std::int64_t;
 
-static constexpr std::string_view kPetNamesAPattern = R"--(\w+)--";
+static constexpr USERVER_NAMESPACE::utils::StringLiteral kPetNamesAPattern = R"--(\w+)--";
 using PetNames = std::vector<std::string>;
 
 struct Rectangle {
@@ -168,6 +180,10 @@ Rectangle Parse(
     USERVER_NAMESPACE::yaml_config::Value json,
     USERVER_NAMESPACE::formats::parse::To<Rectangle>);
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<Rectangle>);
+
 Rectangle FromJsonString(
     std::string_view json,
     USERVER_NAMESPACE::formats::parse::To<Rectangle>);
@@ -188,7 +204,7 @@ void WriteToStream(
     "kind",
     USERVER_NAMESPACE::utils::TrivialSet(
         [](auto selector) {
-            return selector().template Type<std::string_view>()
+            return selector().template Type<USERVER_NAMESPACE::utils::StringLiteral>()
                 .Case("circle")
                 .Case("rectangle")
             ;
@@ -233,6 +249,10 @@ Status Parse(
     USERVER_NAMESPACE::yaml_config::Value json,
     USERVER_NAMESPACE::formats::parse::To<Status>);
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<Status>);
+
 Status Convert(
     std::string_view value,
     USERVER_NAMESPACE::chaotic::convert::To<Status>);
@@ -254,6 +274,7 @@ void WriteToStream(
     USERVER_NAMESPACE::formats::json::StringBuilder& sw);
 
 std::string ToString(Status value);
+USERVER_NAMESPACE::utils::StringLiteral ToStringView(Status value);
 struct TreeNode {
     std::optional<std::string> data{};
     std::optional<USERVER_NAMESPACE::utils::Box<::ns::TreeNode>> left{};
@@ -274,6 +295,10 @@ TreeNode Parse(
 
 TreeNode Parse(
     USERVER_NAMESPACE::yaml_config::Value json,
+    USERVER_NAMESPACE::formats::parse::To<TreeNode>);
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
     USERVER_NAMESPACE::formats::parse::To<TreeNode>);
 
 TreeNode FromJsonString(

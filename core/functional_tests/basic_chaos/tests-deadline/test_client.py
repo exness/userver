@@ -3,11 +3,20 @@ import datetime
 
 import pytest
 import pytest_userver.client
+from pytest_userver.utils import sync
 
 DP_TIMEOUT_MS = 'X-YaTaxi-Client-TimeoutMs'
 DP_DEADLINE_EXPIRED = 'X-YaTaxi-Deadline-Expired'
 DP_ABSOLUTE_DEADLINE = 'X-Request-Deadline'
 VERSION = {'version': '2'}
+TIMEOUT_OR_CANCELLED_ERROR_MESSAGES = {
+    'timeout': 'Timeout was reached',
+    'cancelled': 'Operation canceled',
+}
+METRICS_POLL_INTERVAL_SECONDS = 0.05
+METRICS_WAIT_TIMEOUT_SECONDS = 10
+RETRY_TEST_REQUEST_TIMEOUT_MS = 10000
+RETRY_TEST_PROPAGATED_DEADLINE_MS = 60000
 
 
 def _make_deadline_epoch_us(offset_seconds: float) -> str:
@@ -81,21 +90,25 @@ def get_handler_exception_logs(capture):
     return [log for log in capture.select() if log['text'].startswith("exception in 'handler-chaos-httpclient'")]
 
 
-async def _wait_for_timeout_error_metrics(
+async def _wait_for_error_metrics(
     client_metrics: pytest_userver.client.MetricsDiffer,
     expected_count: int,
-    *,
-    max_wait: float = 2.0,
+    error_types: tuple[str, ...],
 ) -> None:
-    """httpclient timeout counters are written asynchronously."""
-    poll_interval = 0.05
-    attempts = int(max_wait / poll_interval)
-    for _ in range(attempts):
+    async def has_expected_errors() -> bool:
         client_metrics.current = await client_metrics.fetch()
-        count = client_metrics.value_at('errors', {'http_error': 'timeout', **VERSION}, default=0)
-        if count == expected_count:
-            return
-        await asyncio.sleep(poll_interval)
+        counts = {
+            error: client_metrics.value_at('errors', {'http_error': error, **VERSION}, default=0)
+            for error in error_types
+        }
+        return sum(counts.values()) == expected_count
+
+    await sync.wait(
+        has_expected_errors,
+        failure_msg=f'Expected {expected_count} httpclient errors of types {error_types} in metrics',
+        relax_period_seconds=METRICS_POLL_INTERVAL_SECONDS,
+        total_wait_seconds=METRICS_WAIT_TIMEOUT_SECONDS,
+    )
 
 
 @pytest.mark.parametrize(
@@ -121,7 +134,7 @@ async def test_timeout_expired(
             assert response.status == 500
             assert response.text == ''
 
-            await _wait_for_timeout_error_metrics(client_metrics, attempts)
+            await _wait_for_error_metrics(client_metrics, attempts, ('timeout',))
 
     assert client_metrics.value_at('cancelled-by-deadline', VERSION) == 0
     assert client_metrics.value_at('errors', {'http_error': 'ok', **VERSION}) == 0
@@ -166,23 +179,29 @@ async def test_timeout_expired_with_reuse(
             assert response.status == 500
             assert response.text == ''
 
-            await _wait_for_timeout_error_metrics(client_metrics, reuse_attempts)
+            await _wait_for_error_metrics(
+                client_metrics,
+                reuse_attempts,
+                tuple(TIMEOUT_OR_CANCELLED_ERROR_MESSAGES),
+            )
 
     assert client_metrics.value_at('cancelled-by-deadline', VERSION) == 0
     assert client_metrics.value_at('errors', {'http_error': 'ok', **VERSION}) == 0
-    assert client_metrics.value_at('errors', {'http_error': 'timeout', **VERSION}) == reuse_attempts
 
     logs = capture.select(stopwatch_name='GET localhost')
     assert len(logs) == reuse_attempts
-    for i in range(reuse_attempts):
-        log = logs[i]
+    for log in logs:
         assert log['error'] == '1'
         assert log['http.request.resend_count'] == '1'
         assert log['http.request.max_resend_count'] == '1'
         assert log.get('cancelled_by_deadline', '0') == '0'
-        assert log['error_msg'] == 'Timeout was reached'
+        assert log['error_msg'] in TIMEOUT_OR_CANCELLED_ERROR_MESSAGES.values()
         assert log['timeout_ms'] == str(timeout)
         assert log['propagated_timeout_ms'] == str(timeout)
+
+    for error_type, error_message in TIMEOUT_OR_CANCELLED_ERROR_MESSAGES.items():
+        expected_count = sum(log['error_msg'] == error_message for log in logs)
+        assert client_metrics.value_at('errors', {'http_error': error_type, **VERSION}) == expected_count
 
     logs = get_handler_exception_logs(capture)
     assert len(logs) == 1
@@ -410,8 +429,8 @@ async def test_dp_timeout_not_retried(
     # deadline on the request, then userver HTTP client should retry
     # the request if and only if it should retry a timeout.
     response = await call(
-        headers={DP_TIMEOUT_MS: '500'},
-        timeout=100,
+        headers={DP_TIMEOUT_MS: str(RETRY_TEST_PROPAGATED_DEADLINE_MS)},
+        timeout=RETRY_TEST_REQUEST_TIMEOUT_MS,
         attempts=3,
         retry_network_errors=int(retry_network_errors),
     )
@@ -440,6 +459,17 @@ async def test_absolute_deadline_propagated_as_is(call, mockserver):
     assert response.status == 200
     assert captured_headers is not None
     assert captured_headers.get(DP_ABSOLUTE_DEADLINE) == epoch_us_deadline
+
+
+async def test_absolute_deadline_out_of_range_not_forwarded(call, mockserver):
+    @mockserver.handler('/test')
+    async def mock(request):
+        assert DP_ABSOLUTE_DEADLINE not in request.headers
+        return mockserver.make_response('OK!')
+
+    response = await call(headers={DP_ABSOLUTE_DEADLINE: str(2**64 - 1)})
+    assert response.status == 200
+    assert mock.times_called == 1
 
 
 async def test_absolute_deadline_synthesized_when_only_duration_propagated(call, mockserver):

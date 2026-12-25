@@ -13,13 +13,15 @@ if(${CMAKE_SOURCE_DIR}/.git/HEAD IS_NEWER_THAN ${BUILD_CONFIG})
     configure_file(${CMAKE_CURRENT_SOURCE_DIR}/build_config.hpp.in ${BUILD_CONFIG} ESCAPE_QUOTES @ONLY)
 endif()
 
-file(GLOB_RECURSE SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp ${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
 )
 
-file(GLOB_RECURSE UNIT_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*_test.cpp)
+file(GLOB_RECURSE UNIT_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*_test.cpp)
 
-list(REMOVE_ITEM SOURCES ${UNIT_TEST_SOURCES})
+file(GLOB_RECURSE STRESS_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*_stresstest.cpp)
+
+list(REMOVE_ITEM SOURCES ${UNIT_TEST_SOURCES} ${STRESS_TEST_SOURCES})
 
 file(GLOB_RECURSE BENCH_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*_benchmark.cpp)
 file(GLOB_RECURSE LIBUBENCH_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/main.cpp)
@@ -64,9 +66,6 @@ add_library(${PROJECT_NAME} STATIC ${SOURCES})
 # thread_local usage in Moodycamel is incompatible with userver scheduler that migrates coroutines between threads.
 target_compile_definitions(${PROJECT_NAME} PUBLIC MOODYCAMEL_NO_THREAD_LOCAL)
 
-include(GenGdbPrinters)
-gen_gdb_cmd(${PROJECT_NAME} "cmd/utask")
-
 if(USERVER_DISABLE_PHDR_CACHE)
     target_compile_definitions(${PROJECT_NAME} PRIVATE USERVER_DISABLE_PHDR_CACHE)
 endif()
@@ -98,17 +97,18 @@ endif()
 target_link_libraries(
     ${PROJECT_NAME}
     PUBLIC userver-universal Boost::locale CURL::libcurl
-    PRIVATE Boost::filesystem
-            Boost::program_options
-            Boost::iostreams
-            Iconv::Iconv
-            OpenSSL::SSL
-            OpenSSL::Crypto
-            ZLIB::ZLIB
+    PRIVATE Boost::atomic Boost::program_options Iconv::Iconv OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB
 )
 if(TARGET Boost::endian)
     # Boost from CPM
-    target_link_libraries(${PROJECT_NAME} PUBLIC userver-universal Boost::endian Boost::lockfree)
+    target_link_libraries(${PROJECT_NAME} PUBLIC Boost::endian Boost::lockfree)
+endif()
+if(BOOST_CPM)
+    target_link_libraries(
+        ${PROJECT_NAME}
+        PUBLIC Boost::smart_ptr
+        PRIVATE Boost::exception
+    )
 endif()
 
 list(
@@ -300,10 +300,22 @@ endif()
 
 if(USERVER_BUILD_TESTS)
     add_executable(${PROJECT_NAME}-unittest ${UNIT_TEST_SOURCES})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(${PROJECT_NAME}-unittest PRIVATE tests/fs_cache_client_inotify_test.cpp)
+    endif()
+
     target_include_directories(${PROJECT_NAME}-unittest PRIVATE $<TARGET_PROPERTY:${PROJECT_NAME},INCLUDE_DIRECTORIES>)
-    target_link_libraries(${PROJECT_NAME}-unittest PRIVATE userver-utest)
+    target_link_libraries(${PROJECT_NAME}-unittest PRIVATE userver-utest OpenSSL::Crypto)
 
     add_google_tests(${PROJECT_NAME}-unittest)
+
+    add_executable(${PROJECT_NAME}-stresstest ${STRESS_TEST_SOURCES})
+    target_include_directories(
+        ${PROJECT_NAME}-stresstest PRIVATE $<TARGET_PROPERTY:${PROJECT_NAME},INCLUDE_DIRECTORIES>
+    )
+    target_link_libraries(${PROJECT_NAME}-stresstest PRIVATE userver-utest)
+    add_google_tests(${PROJECT_NAME}-stresstest)
+
     add_subdirectory(functional_tests)
 endif()
 

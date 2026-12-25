@@ -20,6 +20,7 @@
 #include <engine/ev/watcher/periodic_watcher.hpp>
 #include <storages/redis/impl/cluster_topology.hpp>
 #include <storages/redis/impl/cluster_topology_holder.hpp>
+#include <storages/redis/impl/keyshard.hpp>
 #include <storages/redis/impl/redis_connection_holder.hpp>
 #include <storages/redis/impl/sentinel.hpp>
 #include <storages/redis/impl/sentinel_topology_holder.hpp>
@@ -27,6 +28,7 @@
 #include <storages/redis/impl/topology_holder_base.hpp>
 
 #include "command_control_impl.hpp"
+#include "retry_policy.hpp"
 
 USERVER_NAMESPACE_BEGIN
 
@@ -140,6 +142,39 @@ logging::LogHelper& operator<<(logging::LogHelper& os, CommandSpecialPrinter v) 
     return os;
 }
 
+bool TrySubscribe(const ClusterTopology& topology, const CommandPtr& command) {
+    const auto target = command->control.force_server_id.value_or(ServerId{});
+    const auto try_shard = [&](std::size_t shard) {
+        const auto& owner = topology.GetClusterShardByIndex(shard);
+        if (command->read_only) {
+            return owner.AsyncCommand(command);
+        }
+        const auto master = owner.GetAvailableSubscriptionMaster();
+        return master && (target.IsAny() || *master == target) && owner.AsyncCommand(command);
+    };
+
+    // Queued commands can outlive the slot map used when they were submitted.
+    if (command->GetName() == "ssubscribe") {
+        return try_shard(topology.GetShardIndexBySlot(HashSlot(command->args.GetCommandAndChannel().channel)));
+    }
+    if (!target.IsAny()) {
+        // The address only narrows the search. The connection must still match the exact ServerId.
+        const auto shard = topology.GetShardByHostPort(target.GetDescription());
+        return shard && try_shard(*shard);
+    }
+    if (command->read_only) {
+        return try_shard(ClusterTopology::kUnknownShard);
+    }
+    // The cluster-wide shard designates just one master. A fresh SUBSCRIBE or
+    // PSUBSCRIBE can use any available master, including after a disconnect.
+    for (std::size_t shard = 0; shard < topology.GetShardsCount(); ++shard) {
+        if (try_shard(shard)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void InvokeCommand(CommandPtr command, ReplyPtr&& reply, const logging::LogExtra& log_extra) {
     UASSERT(reply);
     UASSERT(command);
@@ -243,6 +278,10 @@ SentinelImpl::SentinelImpl(
           kSentinelGetHostsCheckInterval
       )),
       key_shard_factory_(std::move(creation_config.key_shard_factory)),
+      balance_subscriptions_by_load_(
+          key_shard_factory_.GetShardingStrategy() == ShardingStrategy::kRedisCluster &&
+          creation_config.subscription_balancing.strategy != SubscriptionBalancingStrategy::kNone
+      ),
       key_shard_(key_shard_factory_(shards.size())),
       shard_group_name_(std::move(shard_group_name)),
       conns_(conns),
@@ -253,6 +292,11 @@ SentinelImpl::SentinelImpl(
 {
     log_extra_.Extend("shard_group_name", shard_group_name_);
 
+    const auto connection_mode =
+        creation_config.connection_mode == ConnectionMode::kSubscriptions &&
+                creation_config.subscription_balancing.strategy != SubscriptionBalancingStrategy::kNone
+            ? ConnectionMode::kCommandsAndSubscriptions
+            : creation_config.connection_mode;
     const auto topology_update_method = creation_config.topology_update_method;
     const auto& key_shard_type = key_shard_factory_.GetShardingStrategy();
     topology_holder_ = [&]() -> std::unique_ptr<TopologyHolderBase> {
@@ -262,14 +306,15 @@ SentinelImpl::SentinelImpl(
                 redis_thread_pool,
                 shard_group_name_,
                 credentials,
-                shards,
                 conns,
                 connection_security,
                 topology_update_method,
                 creation_config.required_mode == storages::redis::WaitConnectedMode::kNoWait
                     ? Hysteresis::Config()
                     : Hysteresis::Config{.consecutive_failures = 3, .consecutive_ok = 5},
-                creation_config.max_disconnect_time
+                creation_config.max_disconnect_time,
+                connection_mode,
+                creation_config.subscription_balancing.strategy
             );
         } else if (key_shard_type == ShardingStrategy::kRedisStandalone) {
             LOG_DEBUG() << log_extra_ << "Construct Standalone topology holder";
@@ -281,8 +326,14 @@ SentinelImpl::SentinelImpl(
                 shard_group_name_,
                 credentials,
                 database_index_,
-                conns.front()
+                conns.front(),
+                connection_mode
             );
+        }
+
+        if (creation_config.refresh_topology_on_primary_unavailable) {
+            const utils::TokenBucket::RefillPolicy policy{.amount = 1, .interval = std::chrono::milliseconds(250)};
+            topology_refresh_limit_.emplace(1, policy);
         }
 
         return std::make_unique<SentinelTopologyHolder>(
@@ -293,7 +344,9 @@ SentinelImpl::SentinelImpl(
             database_index_,
             shards,
             conns,
-            connection_security
+            connection_security,
+            creation_config.max_disconnect_time,
+            connection_mode
         );
     }();
 }
@@ -302,6 +355,10 @@ SentinelImpl::~SentinelImpl() {
     delete_started_ = true;
     Stop();
     topology_holder_.reset();
+}
+
+rcu::ReadablePtr<ClusterTopology, rcu::ExclusiveRcuTraits> SentinelImpl::GetTopology() const {
+    return topology_holder_->GetTopology();
 }
 
 std::unordered_map<ServerId, size_t, ServerIdHasher> SentinelImpl::GetAvailableServersWeighted(
@@ -316,18 +373,18 @@ std::unordered_map<ServerId, size_t, ServerIdHasher> SentinelImpl::GetAvailableS
     return topology->GetAvailableServersWeighted(kUnknownShard, with_master, cc);
 }
 
-void SentinelImpl::WaitConnectedDebug(bool allow_empty_slaves) {
+void SentinelImpl::WaitConnectedDebug(bool allow_empty_slaves, ConnectionKind kind) {
     const auto mode = allow_empty_slaves ? WaitConnectedMode::kMaster : WaitConnectedMode::kMasterAndSlave;
 
     const auto config = dynamic_config_source_.GetSnapshot();
     const auto& wait_settings = config[storages::redis::kConfig].redis_wait_connected;
     const RedisWaitConnected wait_connected{mode, /*throw_on_fail=*/true, wait_settings.timeout};
-    WaitConnectedOnce(wait_connected);
+    WaitConnectedOnce(wait_connected, kind);
 }
 
-void SentinelImpl::WaitConnectedOnce(RedisWaitConnected wait_connected) {
+void SentinelImpl::WaitConnectedOnce(RedisWaitConnected wait_connected, ConnectionKind kind) {
     auto deadline = engine::Deadline::FromDuration(wait_connected.timeout);
-    if (!topology_holder_->WaitReadyOnce(deadline, wait_connected.mode)) {
+    if (!topology_holder_->WaitReadyOnce(deadline, wait_connected.mode, kind)) {
         auto topology = topology_holder_->GetTopology();
         const std::string msg = fmt::format(
             "Failed to init cluster slots for redis, shard_group_name={} in {} "
@@ -335,8 +392,8 @@ void SentinelImpl::WaitConnectedOnce(RedisWaitConnected wait_connected) {
             shard_group_name_,
             wait_connected.timeout.count(),
             ToString(wait_connected.mode),
-            topology_holder_->GetReadinessInfo(),
-            topology->GetReadinessInfo()
+            topology_holder_->GetReadinessInfo(kind),
+            topology->GetReadinessInfo(kind)
         );
         if (wait_connected.throw_on_fail) {
             throw ClientNotConnectedException(msg);
@@ -346,21 +403,27 @@ void SentinelImpl::WaitConnectedOnce(RedisWaitConnected wait_connected) {
     }
 }
 
-bool SentinelImpl::IsReady(const HealthCheckParams& params) const { return topology_holder_->IsReady(params); }
+bool SentinelImpl::IsReady(const HealthCheckParams& params, ConnectionKind kind) const {
+    return topology_holder_->IsReady(params, kind);
+}
 
 void SentinelImpl::ForceUpdateHosts() { topology_holder_->SendUpdateClusterTopology(); }
 
 void SentinelImpl::Init() {
-    topology_holder_->GetSignalNodeStateChanged().connect([this](std::string host_port, Redis::State /*state*/) {
-        const auto topology = topology_holder_->GetTopology();
-        const auto shard_opt = topology->GetShardByHostPort(host_port);
-        if (!shard_opt) {
-            // changed state of node not used in cluster (e.g. no slots assigned)
-            return;
-        }
+    topology_holder_->GetSignalNodeStateChanged()
+        .connect([this](std::string host_port, ConnectionKind kind, Redis::State /*state*/) {
+            if (kind != ConnectionKind::kSubscription) {
+                return;
+            }
+            const auto topology = topology_holder_->GetTopology();
+            const auto shard_opt = topology->GetShardByHostPort(host_port);
+            if (!shard_opt) {
+                // changed state of node not used in cluster (e.g. no slots assigned)
+                return;
+            }
 
-        sentinel_obj_.NotifyInstancesChanged(*shard_opt);
-    });
+            sentinel_obj_.NotifyInstancesChanged(*shard_opt);
+        });
 
     topology_holder_->GetSignalTopologyChanged().connect([this](size_t shards_count) {
         sentinel_obj_.NotifyTopologyChanged(shards_count);
@@ -381,7 +444,8 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
 
     const CommandPtr command = scommand.command;
     const size_t shard = scommand.shard;
-    const bool master = scommand.master;
+    const bool targeted_unsubscribe = balance_subscriptions_by_load_ && command->IsTargetedUnsubscribe();
+    const bool master = scommand.master && !targeted_unsubscribe;
     const auto start = scommand.start;
     const auto counter = command->counter;
     const CommandPtr command_check_errors(PrepareCommand(
@@ -400,8 +464,14 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
 
             const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
 
-            const bool error_ask = reply->data.IsErrorAsk();
+            // The FSM must see disconnects before retrying on another connection.
+            // A transport retry or redirect would reuse the old subscription request ID.
+            const bool subscription =
+                balance_subscriptions_by_load_ && ccommand->args.GetCommandCount() == 1 &&
+                ccommand->args.begin()->IsSubscribesCommand();
+            const bool error_ask = !subscription && reply->data.IsErrorAsk();
             const bool error_moved =
+                !subscription &&
                 reply->data.IsErrorMoved()
                 // *SUBSCRIBE commands have logic in FSM, those commands do not expect retries on move.
                 // The behavior is tested in redis/functional_tests/cluster_auto_topology_pubsub/tests
@@ -413,15 +483,20 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
                     << " movedto:" << ParseMovedShard(reply->data.GetError()) << " args:" << ccommand->args;
                 this->topology_holder_->SendUpdateClusterTopology();
             }
+
+            if (topology_refresh_limit_ && master && reply->IsReadonlyError()) {
+                RequestSentinelTopologyUpdate();
+            }
+
             const bool retry_to_master =
                 !master && reply->data.IsNil() && command->control.force_retries_to_master_on_nil_reply;
+            const auto retry_outcome = ClassifyReplyForRetry(*reply);
             const bool retry =
-                (retry_to_master || reply->status != ReplyStatus::kOk || error_ask || error_moved ||
-                 reply->IsUnusableInstanceError() || reply->IsReadonlyError() || reply->data.IsErrorClusterdown()) &&
+                (retry_to_master || retry_outcome == RetryOutcome::kRetryable || error_ask || error_moved) &&
                 !delete_started_;
 
             std::shared_ptr<Redis> moved_to_instance;
-            if (retry) {
+            if (!subscription && retry) {
                 const CommandControlImpl cc{command->control};
                 const size_t new_shard = shard;
                 size_t retries_left = cc.max_retries - 1;
@@ -434,7 +509,11 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
                     if (!command->redirected || (error_ask && !command->asking)) {
                         ++retries_left;
                     }
-                    moved_to_instance = topology_holder_->GetRedisInstance(host_port);
+                    const auto kind =
+                        ccommand->args.GetCommandCount() == 1 && ccommand->args.begin()->IsSubscribesCommand()
+                            ? ConnectionKind::kSubscription
+                            : ConnectionKind::kCommand;
+                    moved_to_instance = topology_holder_->GetRedisInstance(host_port, kind);
                     if (!moved_to_instance) {
                         LOG_WARNING() << log_extra_ << "moved to unknown host " << host_port;
                         /// Can we do something else?? We don't have client for this
@@ -446,7 +525,6 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
                 if (now < until && retries_left > 0) {
                     const auto timeout_all = std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
                     command->control.timeout_single = std::min(cc.timeout_single, timeout_all);
-                    command->control.timeout_all = timeout_all;
                     command->control.max_retries = retries_left;
 
                     auto new_command = PrepareCommand(
@@ -464,7 +542,10 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
                     );
                     new_command->log_extra = std::move(command->log_extra);
                     if (moved_to_instance) {
-                        moved_to_instance->AsyncCommand(new_command);
+                        if (moved_to_instance->AsyncCommand(new_command)) {
+                            return;
+                        }
+                        command->log_extra = std::move(new_command->log_extra);
                     } else {
                         AsyncCommand(
                             SentinelCommand(
@@ -475,8 +556,8 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
                             ),
                             ccommand->instance_idx
                         );
+                        return;
                     }
-                    return;
                 }
             }
 
@@ -502,12 +583,39 @@ void SentinelImpl::AsyncCommand(const SentinelCommand& scommand, size_t prev_ins
         !master
     ));
 
+    if (targeted_unsubscribe) {
+        // The original connection can outlive its shard's position in the topology.
+        const auto server_id = *command->control.force_server_id;
+        const auto
+            connection = topology_holder_->GetRedisInstance(server_id.GetDescription(), ConnectionKind::kSubscription);
+        if (connection && connection->GetServerId() == server_id && connection->AsyncCommand(command_check_errors)) {
+            return;
+        }
+    }
     const auto topology = topology_holder_->GetTopology();
-    const auto& master_shard = topology->GetClusterShardByIndex(shard);
-    if (!master_shard.AsyncCommand(command_check_errors)) {
+    const bool subscription =
+        balance_subscriptions_by_load_ && command_check_errors->args.GetCommandCount() == 1 &&
+        command_check_errors->args.begin()->IsSubscribeCommand();
+    const bool sent =
+        subscription
+            ? TrySubscribe(*topology, command_check_errors)
+            : topology->GetClusterShardByIndex(shard).AsyncCommand(command_check_errors);
+    if (!sent) {
+        if (topology_refresh_limit_ && master) {
+            RequestSentinelTopologyUpdate();
+        }
+
         scommand.command->args = std::move(command_check_errors->args);
         AsyncCommandFailed(scommand);
         return;
+    }
+}
+
+void SentinelImpl::RequestSentinelTopologyUpdate() {
+    if (!delete_started_ && topology_refresh_limit_->Obtain()) {
+        // The holder may drop this request if a refresh is already in progress.
+        // Periodic polling still runs.
+        topology_holder_->SendUpdateClusterTopology();
     }
 }
 
@@ -593,7 +701,7 @@ bool SentinelImpl::StartClosingCommandQueue() {
 }
 
 void SentinelImpl::WaitForCommandProducers() const noexcept {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     command_admission_.WaitForNoActivePermits();
 }
 
@@ -607,9 +715,7 @@ bool SentinelImpl::EnqueueCommand(SentinelCommand command) {
 
 size_t SentinelImpl::ShardsCount() const {
     const auto ptr = topology_holder_->GetTopology();
-    const auto res = ptr->GetShardsCount();
-    UASSERT(res != 0);
-    return res;
+    return ptr->GetShardsCount();
 }
 
 size_t SentinelImpl::GetClusterSlotsCalledCounter() { return ClusterTopologyHolder::GetClusterSlotsCalledCounter(); }

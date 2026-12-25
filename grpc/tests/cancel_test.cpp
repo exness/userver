@@ -8,6 +8,7 @@
 #include <userver/engine/single_consumer_event.hpp>
 #include <userver/engine/sleep.hpp>
 #include <userver/utest/log_capture_fixture.hpp>
+#include <userver/utest/port_reservation.hpp>
 
 #include <userver/ugrpc/client/client_factory.hpp>
 #include <userver/ugrpc/client/exceptions.hpp>
@@ -223,15 +224,16 @@ UTEST_F_MT(GrpcServerEcho, DestroyServerDuringRequest, 2) {
         UEXPECT_NO_THROW(EXPECT_FALSE(call.Read(response)));
     });
 
-    GetServer().StopServing(engine::Deadline::FromDuration(std::chrono::seconds(1)));
+    GetServer().StopServing(engine::Deadline::FromDuration(utest::kMaxTestWaitTime));
     complete_rpc.Get();
 }
 
 UTEST(GrpcServer, DeadlineAffectsWaitForReady) {
+    const utest::PortReservation reservation{{.ip_version = utest::PortReservation::IpVersion::kV6}};
     ugrpc::tests::StandaloneClientFactory client_factory;
 
     auto client = client_factory.MakeClient<
-        sample::ugrpc::UnitTestServiceClient>(ugrpc::tests::MakeIpv6Endpoint(ugrpc::tests::GetFreeIpv6Port()));
+        sample::ugrpc::UnitTestServiceClient>(ugrpc::tests::MakeIpv6Endpoint(reservation.GetPort()));
 
     ugrpc::client::CallOptions call_options;
     call_options.SetTimeout(100ms);
@@ -335,10 +337,21 @@ namespace {
 
 class UnitTestServiceCancelError final : public sample::ugrpc::UnitTestServiceBase {
 public:
-    ChatResult Chat(CallContext& /*context*/, ChatReaderWriter& /*stream*/) override {
-        engine::SleepFor(std::chrono::milliseconds(500));
+    ChatResult Chat(CallContext&, ChatReaderWriter&) override {
+        chat_started_.Send();
+
+        engine::SingleConsumerEvent wait_for_cancel;
+        EXPECT_EQ(
+            wait_for_cancel.WaitUntil(engine::Deadline::FromDuration(utest::kMaxTestWaitTime)),
+            engine::FutureStatus::kCancelled
+        );
         throw std::runtime_error("Some error");
     }
+
+    bool WaitForChatStart() { return chat_started_.WaitForEventFor(utest::kMaxTestWaitTime); }
+
+private:
+    engine::SingleConsumerEvent chat_started_;
 };
 
 }  // namespace
@@ -352,7 +365,7 @@ UTEST_F(GrpcCancelError, CancelByError) {
 
     const auto get_metric = [this](std::string_view name, std::vector<utils::statistics::Label> labels = {}) {
         const auto stats = GetStatistics("grpc.client.total", labels);
-        return stats.SingleMetric(std::string{name}, labels).AsRate();
+        return stats.SingleMetric(std::string{name}).AsRate();
     };
 
     {
@@ -364,14 +377,7 @@ UTEST_F(GrpcCancelError, CancelByError) {
         EXPECT_FALSE(GetStatistics("grpc.client.total", {{"grpc_code", "CANCELLED"}}).SingleMetricOptional("status"));
         EXPECT_EQ(get_metric("status", {{"grpc_code", "UNKNOWN"}}), 0);
 
-        // Make sure server process request
-        const auto deadline = engine::Deadline::FromDuration(utest::kMaxTestWaitTime);
-        while (0 == GetServer().GetTotalRequests()) {
-            if (deadline.IsReached()) {
-                FAIL() << "Server do not process request until max test timeout";
-            }
-            engine::InterruptibleSleepFor(std::chrono::milliseconds{10});
-        }
+        ASSERT_TRUE(GetService().WaitForChatStart()) << "The server did not enter Chat before the test deadline";
     }
 
     // Make sure server logs are written.

@@ -2,6 +2,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include <fmt/format.h>
@@ -9,10 +10,15 @@
 
 #include <engine/io/tests/net_listener.hpp>
 #include <userver/engine/async.hpp>
+#include <userver/engine/deadline.hpp>
+#include <userver/engine/io/socket.hpp>
 #include <userver/http/common_headers.hpp>
+#include <userver/server/http/http_method.hpp>
 #include <userver/server/http/http_request_builder.hpp>
 #include <userver/server/http/http_response.hpp>
+#include <userver/server/http/http_response_body_stream.hpp>
 #include <userver/utest/utest.hpp>
+#include <userver/utils/text_light.hpp>
 
 #include <server/request/response_data_accounter.hpp>
 
@@ -31,6 +37,76 @@ struct ResponseContext final {
           response(server::http::GetHttpResponseImpl(*request))
     {}
 };
+
+std::string SendAndReadResponse(server::http::HttpResponseImpl& response) {
+    const auto deadline = engine::Deadline::FromDuration(utest::kMaxTestWaitTime);
+    auto [server, client] = engine::io::tests::TcpListener{}.MakeSocketPair(deadline);
+    auto send_task = engine::AsyncNoTracing(
+        [&response](engine::io::Socket socket) { response.SendResponse(socket); },
+        std::move(server)
+    );
+
+    std::string reply(4096, '\0');
+    reply.resize(client.RecvAll(reply.data(), reply.size(), deadline));
+    send_task.Get();
+    return reply;
+}
+
+std::vector<std::string_view> GetContentLengthValues(std::string_view reply) {
+    constexpr std::string_view kPrefix = "Content-Length:";
+    const auto headers = reply.substr(0, reply.find("\r\n\r\n"));
+    std::vector<std::string_view> values;
+    for (const auto line : utils::text::SplitIntoStringViewVector(headers, "\r\n")) {
+        if (utils::text::ICaseStartsWith(line, kPrefix)) {
+            values.push_back(utils::text::TrimView(line.substr(kPrefix.size())));
+        }
+    }
+    return values;
+}
+
+TEST(HttpResponse, ThrottleHostnameDisabledByDefault) {
+    server::request::ResponseDataAccounter accounter;
+    const ResponseContext context{accounter};
+
+    context.response.SetThrottleReason("rate limit", std::string{http::headers::ratelimit_reason::kGlobal});
+
+    EXPECT_FALSE(context.response.HasHeader(http::headers::kXYaTaxiRatelimitedBy));
+    EXPECT_EQ(
+        context.response.GetHeader(http::headers::kXYaTaxiRatelimitReason),
+        http::headers::ratelimit_reason::kGlobal
+    );
+}
+
+TEST(HttpResponse, ThrottleHeadersExplicitlyEnabled) {
+    server::request::ResponseDataAccounter accounter;
+    const ResponseContext context{accounter};
+    context.response.AllowSetResponseRatelimitedBy(true);
+
+    context.response.SetThrottleReason("rate limit", std::string{http::headers::ratelimit_reason::kGlobal});
+
+    EXPECT_FALSE(context.response.GetHeader(http::headers::kXYaTaxiRatelimitedBy).empty());
+    EXPECT_EQ(
+        context.response.GetHeader(http::headers::kXYaTaxiRatelimitReason),
+        http::headers::ratelimit_reason::kGlobal
+    );
+}
+
+TEST(HttpResponse, ThrottleHostnameDisabledPreservesReasonAndStatus) {
+    server::request::ResponseDataAccounter accounter;
+    const ResponseContext context{accounter};
+    context.response.AllowSetResponseRatelimitedBy(false);
+    context.response.SetStatus(server::http::HttpStatus::kTooManyRequests);
+
+    context.response
+        .SetThrottleReason("pending responses", std::string{http::headers::ratelimit_reason::kMaxPendingResponses});
+
+    EXPECT_FALSE(context.response.HasHeader(http::headers::kXYaTaxiRatelimitedBy));
+    EXPECT_EQ(
+        context.response.GetHeader(http::headers::kXYaTaxiRatelimitReason),
+        http::headers::ratelimit_reason::kMaxPendingResponses
+    );
+    EXPECT_EQ(context.response.GetStatus(), server::http::HttpStatus::kTooManyRequests);
+}
 
 }  // namespace
 
@@ -217,14 +293,48 @@ TEST(HttpResponse, ExtractDataMovesOwnedBody) {
 }
 
 UTEST(HttpResponse, Smoke) {
-    const auto test_deadline = engine::Deadline::FromDuration(utest::kMaxTestWaitTime);
-
     server::request::ResponseDataAccounter accounter;
-    auto request = server::http::HttpRequestBuilder{accounter}.Build();
-    auto& response = server::http::GetHttpResponseImpl(*request);
+    const ResponseContext context{accounter};
+    auto& response = context.response;
 
     constexpr std::string_view kBody = "test data";
     response.SetData(std::string{kBody});
+    response.SetStatus(server::http::HttpStatus::kOk);
+    response.SetHeader(http::headers::kContentLength, "12345");
+
+    const auto reply = SendAndReadResponse(response);
+    constexpr std::string_view expected_header = "HTTP/1.1 200 OK\r\n";
+    ASSERT_EQ(reply.substr(0, expected_header.size()), expected_header);
+    EXPECT_THAT(GetContentLengthValues(reply), testing::ElementsAre("9"));
+    EXPECT_EQ(response.GetHeader(http::headers::kContentLength), "12345");
+
+    EXPECT_EQ(reply.substr(reply.size() - 4 - kBody.size()), fmt::format("\r\n\r\n{}", kBody));
+}
+
+UTEST(HttpResponse, StreamedContentLength) {
+    server::request::ResponseDataAccounter accounter;
+    const ResponseContext context{accounter};
+    auto& response = context.response;
+    response.SetSystemHeadersEnd();
+    response.SetHeader(http::headers::kContentLength, "12345");
+    {
+        server::http::ResponseBodyStream stream{response};
+        stream.SetEndOfHeaders();
+        stream.PushBodyChunk("body", engine::Deadline{});
+    }
+
+    const auto reply = SendAndReadResponse(response);
+    EXPECT_THAT(reply, testing::HasSubstr("\r\nTransfer-Encoding: chunked\r\n"));
+    EXPECT_THAT(GetContentLengthValues(reply), testing::IsEmpty());
+    EXPECT_EQ(response.GetHeader(http::headers::kContentLength), "12345");
+}
+
+UTEST(HttpResponse, FollowsRequestFieldsSetAfterConstruction) {
+    const auto test_deadline = engine::Deadline::FromDuration(utest::kMaxTestWaitTime);
+
+    server::request::ResponseDataAccounter accounter;
+    auto request = server::http::HttpRequestBuilder{accounter}.SetHttpMajor(1).SetHttpMinor(0).SetIsFinal(true).Build();
+    auto& response = server::http::GetHttpResponseImpl(*request);
     response.SetStatus(server::http::HttpStatus::kOk);
 
     auto [server, client] = engine::io::tests::TcpListener{}.MakeSocketPair(test_deadline);
@@ -238,12 +348,9 @@ UTEST(HttpResponse, Smoke) {
     const auto reply_size = client.RecvAll(buffer.data(), buffer.size(), test_deadline);
 
     const std::string_view reply{buffer.data(), reply_size};
-    constexpr std::string_view expected_header = "HTTP/1.1 200 OK\r\n";
+    constexpr std::string_view expected_header = "HTTP/1.0 200 OK\r\n";
     ASSERT_EQ(reply.substr(0, expected_header.size()), expected_header);
-    const auto expected_content_length = fmt::format("\r\n{}: {}\r\n", http::headers::kContentLength, kBody.size());
-    EXPECT_THAT(reply, testing::HasSubstr(expected_content_length));
-
-    EXPECT_EQ(reply.substr(reply.size() - 4 - kBody.size()), fmt::format("\r\n\r\n{}", kBody));
+    EXPECT_THAT(reply, testing::HasSubstr(fmt::format("\r\n{}: close\r\n", http::headers::kConnection)));
 }
 
 UTEST(HttpResponse, AccounterLifetimeIfNotSent) {
@@ -313,13 +420,61 @@ UTEST_P(HttpResponseBody, ForbiddenBody) {
 
 INSTANTIATE_UTEST_SUITE_P(HttpResponseForbiddenBody, HttpResponseBody, testing::Values(100, 101, 150, 199, 304, 204));
 
-TEST(HttpResponse, GetHeaderDoesntThrow) {
+UTEST(HttpResponse, NoStreamedBodyForHeadRequest) {
+    constexpr std::string_view kHeadersEnd = "\r\n\r\n";
+
+    server::request::ResponseDataAccounter accounter;
+    const auto request = server::http::HttpRequestBuilder{accounter}.SetMethod(server::http::HttpMethod::kHead).Build();
+    auto& response = server::http::GetHttpResponseImpl(*request);
+    response.SetStatus(server::http::HttpStatus::kOk);
+
+    {
+        server::http::ResponseBodyStream body_stream{response};
+        body_stream.SetEndOfHeaders();
+        body_stream.PushBodyChunk("streamed data", engine::Deadline::FromDuration(utest::kMaxTestWaitTime));
+    }
+
+    const auto reply = SendAndReadResponse(response);
+    const auto headers_end = reply.find(kHeadersEnd);
+    ASSERT_NE(headers_end, std::string::npos);
+    EXPECT_EQ(reply.size(), headers_end + kHeadersEnd.size());
+}
+
+TEST(HttpResponse, HeadStreamDoesNotQueueBodyChunks) {
+    server::request::ResponseDataAccounter accounter;
+    const auto request = server::http::HttpRequestBuilder{accounter}.SetMethod(server::http::HttpMethod::kHead).Build();
+    auto& response = server::http::GetHttpResponseImpl(*request);
+
+    response.SetStreamBody();
+    const auto producer = response.GetBodyProducer();
+
+    EXPECT_FALSE(std::get<server::http::HttpResponseImpl::Queue::Producer>(producer).PushNoblock("streamed data"));
+}
+
+TEST(HttpResponse, Headers) {
+    constexpr http::headers::PredefinedHeader kMissingHeader{"nonexistent-header"};
+
     server::request::ResponseDataAccounter accounter{};
     auto request = server::http::HttpRequestBuilder{accounter}.Build();
-    const auto& response = request->GetHttpResponse();
+    auto& response = server::http::GetHttpResponseImpl(*request);
+    response.SetHeader(http::headers::kContentType, "text/plain");
+    response.SetHeader(http::headers::kETag, "");
 
     const auto& header = response.GetHeader("nonexistent-header");
+    const auto present_header = response.TryGetHeader("CONTENT-TYPE");
+    const auto present_predefined_header = response.TryGetHeader(http::headers::kContentType);
+    const auto empty_header = response.TryGetHeader("etag");
+    const auto empty_predefined_header = response.TryGetHeader(http::headers::kETag);
+    const auto missing_header = response.TryGetHeader("nonexistent-header");
+    const auto missing_predefined_header = response.TryGetHeader(kMissingHeader);
+
     EXPECT_TRUE(header.empty());
+    EXPECT_THAT(present_header, testing::Optional(testing::Eq("text/plain")));
+    EXPECT_THAT(present_predefined_header, testing::Optional(testing::Eq("text/plain")));
+    EXPECT_THAT(empty_header, testing::Optional(testing::Eq("")));
+    EXPECT_THAT(empty_predefined_header, testing::Optional(testing::Eq("")));
+    EXPECT_FALSE(missing_header);
+    EXPECT_FALSE(missing_predefined_header);
 }
 
 USERVER_NAMESPACE_END

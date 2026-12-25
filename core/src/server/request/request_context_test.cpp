@@ -1,161 +1,101 @@
 #include <userver/server/request/request_context.hpp>
 
-#include <userver/utest/assert_macros.hpp>
-
 #include <memory>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+
+#include <userver/utest/assert_macros.hpp>
+#include <userver/utest/utest.hpp>
+#include <userver/utils/impl/internal_tag.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
-constexpr std::string_view kKey = "key";
-constexpr std::string_view kOtherKey = "other_key";
+namespace {
 
-TEST(RequestContext, UserData) {
+using server::request::RequestContext;
+using server::request::StorageContext;
+
+static_assert(!std::is_move_constructible_v<RequestContext>);
+
+const utils::AnyStorageDataTag<StorageContext, int> kNumber;
+const utils::AnyStorageDataTag<StorageContext, int> kOtherNumber;
+
+struct NonMovableData final {
+    explicit NonMovableData(int value)
+        : value(value)
+    {}
+    NonMovableData(const NonMovableData&) = delete;
+    NonMovableData(NonMovableData&&) = delete;
+
+    int value;
+};
+
+struct alignas(64) OveralignedData final {
+    int value;
+};
+
+const utils::AnyStorageDataTag<StorageContext, std::unique_ptr<OveralignedData>> kOveralignedData;
+const utils::AnyStorageDataTag<StorageContext, NonMovableData> kNonMovable;
+
+}  // namespace
+
+TEST(RequestContext, TaggedData) {
     server::request::RequestContext context;
-    EXPECT_FALSE(context.GetUserDataOptional<int>());
+    const auto& const_context = context;
+    static_assert(std::is_same_v<decltype(context.GetData(kNumber)), int&>);
+    static_assert(std::is_same_v<decltype(const_context.GetData(kNumber)), const int&>);
+    static_assert(std::is_same_v<decltype(context.GetDataOptional(kNumber)), int*>);
+    static_assert(std::is_same_v<decltype(const_context.GetDataOptional(kNumber)), const int*>);
+    static_assert(noexcept(context.GetDataOptional(kNumber)));
+    static_assert(noexcept(const_context.GetDataOptional(kNumber)));
+    static_assert(noexcept(context.EraseData(kNumber)));
 
-    context.SetUserData(42);
-    ASSERT_TRUE(context.GetUserDataOptional<int>());
-    UEXPECT_THROW(context.GetUserDataOptional<long long>(), std::bad_cast);
-    EXPECT_EQ(context.GetUserData<int>(), 42);
-    EXPECT_EQ(*context.GetUserDataOptional<int>(), 42);
+    EXPECT_EQ(context.GetDataOptional(kNumber), nullptr);
+    EXPECT_EQ(const_context.GetDataOptional(kNumber), nullptr);
+    UEXPECT_THROW(context.GetData(kNumber), std::runtime_error);
 
-    context.EraseUserData();
-    EXPECT_FALSE(context.GetUserDataOptional<int>());
+    auto& number = context.SetData(kNumber, 42);
+    context.EmplaceData(kOtherNumber, 7);
+    EXPECT_EQ(&number, context.GetDataOptional(kNumber));
+    EXPECT_EQ(const_context.GetData(kNumber), 42);
+    EXPECT_EQ(const_context.GetData(kOtherNumber), 7);
+    UEXPECT_THROW(context.SetData(kNumber, 8), std::runtime_error);
+    UEXPECT_THROW(context.EmplaceData(kOtherNumber, 8), std::runtime_error);
+    EXPECT_EQ(const_context.GetData(kNumber), 42);
+    EXPECT_EQ(const_context.GetData(kOtherNumber), 7);
+    number = 84;
+    EXPECT_EQ(const_context.GetData(kNumber), 84);
 
-    context.EmplaceUserData<long long>(42);
-    ASSERT_TRUE(context.GetUserDataOptional<long long>());
-    UEXPECT_THROW(context.GetUserDataOptional<int>(), std::bad_cast);
-    EXPECT_EQ(context.GetUserData<long long>(), 42);
-    EXPECT_EQ(*context.GetUserDataOptional<long long>(), 42);
-
-    UEXPECT_THROW(context.SetUserData<long>(2), std::runtime_error);
-    EXPECT_EQ(context.GetUserData<long long>(), 42);
-
-    context.EraseUserData();
-    context.SetUserData<long>(2);
-    ASSERT_TRUE(context.GetUserDataOptional<long>());
-    UEXPECT_THROW(context.GetUserDataOptional<int>(), std::bad_cast);
-    EXPECT_EQ(context.GetUserData<long>(), 2);
-    EXPECT_EQ(*context.GetUserDataOptional<long>(), 2);
+    context.EraseData(kNumber);
+    context.EraseData(kNumber);
+    EXPECT_EQ(const_context.GetDataOptional(kNumber), nullptr);
+    EXPECT_EQ(const_context.GetData(kOtherNumber), 7);
+    context.EmplaceData(kNumber, 21);
+    EXPECT_EQ(const_context.GetData(kNumber), 21);
 }
 
-TEST(RequestContext, ConstUserData) {
-    server::request::RequestContext context;
-    context.SetUserData<int>(42);
-
-    ASSERT_TRUE(context.GetUserDataOptional<const int&>());
-    ASSERT_TRUE(context.GetUserDataOptional<const int>());
-    ASSERT_TRUE(context.GetUserDataOptional<int>());
-
-    EXPECT_EQ(context.GetUserData<const int&>(), 42);
-    EXPECT_EQ(context.GetUserData<const int>(), 42);
-    EXPECT_EQ(context.GetUserData<int>(), 42);
-
-    EXPECT_EQ(*context.GetUserDataOptional<const int&>(), 42);
-    EXPECT_EQ(*context.GetUserDataOptional<const int>(), 42);
-    EXPECT_EQ(*context.GetUserDataOptional<int>(), 42);
-}
-
-TEST(RequestContext, UserDataReference) {
-    server::request::RequestContext context;
-
+TEST(RequestContext, CopiesLvalue) {
+    RequestContext context;
     int value = 42;
 
-    context.SetUserData(value);
-    ASSERT_TRUE(context.GetUserDataOptional<const int&>());
-    ASSERT_TRUE(context.GetUserDataOptional<int&>());
-    ASSERT_TRUE(context.GetUserDataOptional<int>());
-
+    context.SetData(kNumber, value);
     value = 84;
-    EXPECT_EQ(context.GetUserData<const int&>(), 42);
-    EXPECT_EQ(context.GetUserData<const int>(), 42);
-    EXPECT_EQ(context.GetUserData<int>(), 42);
-    EXPECT_EQ(value, 84);
+
+    EXPECT_EQ(context.GetData(kNumber), 42);
 }
 
-TEST(RequestContext, UserMoveOnlyByConst) {
-    server::request::RequestContext context;
+TEST(RequestContext, TaggedConstructionAndMove) {
+    RequestContext context;
+    context.SetData(kOveralignedData, std::make_unique<OveralignedData>(42));
+    auto& data = context.EmplaceData(kNonMovable, 21);
 
-    auto value = std::make_unique<int>(42);
-
-    context.SetUserData(std::move(value));
-    EXPECT_EQ(*context.GetUserData<std::unique_ptr<int>>(), 42);
-}
-
-TEST(RequestContext, Data) {
-    server::request::RequestContext context;
-    EXPECT_FALSE(context.GetDataOptional<int>(kKey));
-    EXPECT_FALSE(context.GetDataOptional<int>(kOtherKey));
-
-    context.SetData(std::string{kKey}, 42);
-    ASSERT_TRUE(context.GetDataOptional<int>(kKey));
-    UEXPECT_THROW(context.GetDataOptional<long long>(kKey), std::bad_cast);
-    EXPECT_FALSE(context.GetDataOptional<int>(kOtherKey));
-    EXPECT_EQ(context.GetData<int>(kKey), 42);
-    EXPECT_EQ(*context.GetDataOptional<int>(kKey), 42);
-
-    context.EmplaceData<long long>(std::string{kOtherKey}, 1);
-    ASSERT_TRUE(context.GetDataOptional<long long>(kOtherKey));
-    UEXPECT_THROW(context.GetDataOptional<int>(kOtherKey), std::bad_cast);
-    EXPECT_EQ(context.GetData<long long>(kOtherKey), 1);
-    EXPECT_EQ(*context.GetDataOptional<long long>(kOtherKey), 1);
-    EXPECT_EQ(context.GetData<int>(kKey), 42);
-
-    UEXPECT_THROW(context.SetData<long long>(std::string{kKey}, 2), std::runtime_error);
-    EXPECT_EQ(context.GetData<int>(kKey), 42);
-    EXPECT_EQ(context.GetData<long long>(kOtherKey), 1);
-
-    context.EraseData(kKey);
-    EXPECT_FALSE(context.GetDataOptional<int>(kKey));
-    ASSERT_TRUE(context.GetDataOptional<long long>(kOtherKey));
-    EXPECT_EQ(*context.GetDataOptional<long long>(kOtherKey), 1);
-
-    context.SetData<long long>(std::string{kKey}, 2);
-    EXPECT_EQ(context.GetData<long long>(kOtherKey), 1);
-    EXPECT_EQ(context.GetData<long long>(kKey), 2);
-}
-
-TEST(RequestContext, ConstData) {
-    server::request::RequestContext context;
-    context.SetData<int>(std::string{kKey}, 42);
-
-    ASSERT_TRUE(context.GetDataOptional<const int&>(kKey));
-    ASSERT_TRUE(context.GetDataOptional<const int>(kKey));
-    ASSERT_TRUE(context.GetDataOptional<int>(kKey));
-
-    EXPECT_EQ(context.GetData<const int&>(kKey), 42);
-    EXPECT_EQ(context.GetData<const int>(kKey), 42);
-    EXPECT_EQ(context.GetData<int>(kKey), 42);
-
-    EXPECT_EQ(*context.GetDataOptional<const int&>(kKey), 42);
-    EXPECT_EQ(*context.GetDataOptional<const int>(kKey), 42);
-    EXPECT_EQ(*context.GetDataOptional<int>(kKey), 42);
-}
-
-TEST(RequestContext, DataReference) {
-    server::request::RequestContext context;
-
-    int value = 42;
-
-    context.SetData<int>(std::string{kKey}, value);
-    ASSERT_TRUE(context.GetDataOptional<const int&>(kKey));
-    ASSERT_TRUE(context.GetDataOptional<int&>(kKey));
-    ASSERT_TRUE(context.GetDataOptional<int>(kKey));
-
-    value = 84;
-    EXPECT_EQ(context.GetData<const int&>(kKey), 42);
-    EXPECT_EQ(context.GetData<const int>(kKey), 42);
-    EXPECT_EQ(context.GetData<int>(kKey), 42);
-    EXPECT_EQ(value, 84);
-}
-
-TEST(RequestContext, MoveOnlyByConst) {
-    server::request::RequestContext context;
-
-    auto value = std::make_unique<int>(42);
-
-    context.SetData(std::string{kKey}, std::move(value));
-    EXPECT_EQ(*context.GetData<std::unique_ptr<int>>(kKey), 42);
+    RequestContext moved(utils::impl::InternalTag{}, std::move(context));
+    EXPECT_EQ(&data, moved.GetDataOptional(kNonMovable));
+    EXPECT_EQ(std::as_const(moved).GetData(kNonMovable).value, 21);
+    const auto& overaligned_data = moved.GetData(kOveralignedData);
+    ASSERT_TRUE(overaligned_data);
+    EXPECT_EQ(overaligned_data->value, 42);
 }
 
 USERVER_NAMESPACE_END

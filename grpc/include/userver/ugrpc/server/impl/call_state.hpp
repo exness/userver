@@ -1,24 +1,25 @@
 #pragma once
 
+#include <chrono>
+#include <cstddef>
+#include <memory>
 #include <optional>
 #include <string_view>
 
-#include <boost/container/flat_map.hpp>
-
+#include <google/protobuf/arena.h>
 #include <grpcpp/completion_queue.h>
 #include <grpcpp/server_context.h>
 
 #include <userver/dynamic_config/fwd.hpp>
 #include <userver/dynamic_config/snapshot.hpp>
-#include <userver/logging/fwd.hpp>
 #include <userver/tracing/in_place_span.hpp>
 #include <userver/utils/any_storage.hpp>
+#include <userver/utils/assert.hpp>
 
 #include <userver/ugrpc/impl/statistics_scope.hpp>
 #include <userver/ugrpc/rpc_type.hpp>
 #include <userver/ugrpc/server/middlewares/fwd.hpp>
 #include <userver/ugrpc/server/storage_context.hpp>
-#include <userver/ugrpc/status_codes.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -28,9 +29,11 @@ class StatisticsStorage;
 
 namespace ugrpc::server::impl {
 
-// Non-templated dependencies of CallProcessor. Must be movable.
+struct ServiceTracingConfig;
+
+// Non-templated dependencies of CallState. Must be movable.
 struct CallParams {
-    grpc::ServerContext& server_context;
+    grpc::ServerContextBase& server_context;
     RpcType rpc_type{};
     const std::string_view call_name;
     const std::string_view service_name;
@@ -39,21 +42,31 @@ struct CallParams {
     ugrpc::impl::StatisticsStorage& statistics_storage;
     const Middlewares& middlewares;
     const dynamic_config::Source& config_source;
-    const boost::container::flat_map<grpc::StatusCode, logging::Level>& status_codes_log_level;
-    const bool otel_trace_sampling_enabled;
+    const ServiceTracingConfig& tracing_config;
+    const bool use_protobuf_arena;
+    const std::chrono::steady_clock::time_point call_accept_time;
 };
 
-// Non-templated state of CallProcessor. Can be non-movable.
+// Non-templated call state owned by AsyncCallProcessor. Can be non-movable.
 struct CallState : CallParams {
     explicit CallState(CallParams&& params);
 
+    void CreateSpan();
+
+    bool HasSpan() const noexcept { return span.has_value(); }
+
     tracing::Span& GetSpan() noexcept {
-        UASSERT(span);
+        UASSERT(HasSpan());
         return span->Get();
     }
 
+    std::shared_ptr<google::protobuf::Arena> arena;
     std::optional<tracing::InPlaceSpan> span;
     ugrpc::impl::RpcStatisticsScope statistics_scope;
+    // Wire size of the request message most recently received. Written only by the read side.
+    std::optional<std::size_t> latest_request_size_bytes;
+    // Wire size of the response message most recently sent. Written only by the write side.
+    std::optional<std::size_t> latest_response_size_bytes;
     std::optional<dynamic_config::Snapshot> config_snapshot;
     utils::AnyStorage<StorageContext> storage_context{};
 };

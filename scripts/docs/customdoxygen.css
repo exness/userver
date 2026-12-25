@@ -423,11 +423,43 @@ html.dark-mode .sm.sm-dox li:last-child ul li a {
 #links {
   order: 3;
   display: flex;
+  align-items: center;
   margin-left: 10px;
 }
 
-#telegram_channel {
+#links > a.titlelink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   margin-left: 5px;
+}
+
+#yc_header svg,
+#telegram_channel img,
+#github_header img.gh-logo {
+  display: block;
+  width: 32px;
+  height: 32px;
+}
+
+#links #wiki_menu_link svg {
+  display: block;
+  width: 32px;
+  height: 32px;
+  transform: scale(1.1875);
+  transform-origin: center;
+}
+
+#links #wiki_menu_link svg path {
+  fill: rgb(255, 255, 255);
+}
+
+#links #wiki_menu_link:hover svg path {
+  fill: var(--primary-color);
 }
 
 #MSearchBox {
@@ -764,7 +796,6 @@ html.dark-mode dark-mode-toggle:hover {
   }
 
   #github_header {
-    padding: 0;
     order: 3;
   }
 
@@ -831,6 +862,11 @@ html.dark-mode dark-mode-toggle:hover {
 
   .sm.sm-dox>li:last-child {
     border-radius: 0 0 var(--border-radius-large) var(--border-radius-large);
+  }
+
+  #top:has(#main-menu-state:focus-visible) .main-menu-btn {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
   }
 
   .main-menu-btn {
@@ -935,7 +971,7 @@ html.dark-mode dark-mode-toggle:hover {
     display: none;
     position: absolute;
     flex-direction: column;
-    width: 300px;
+    max-width: calc(100vw - 20px);
     background-color: white;
     border-radius: var(--border-radius-large);
     border: 1px solid #d3d1d1;
@@ -947,7 +983,7 @@ html.dark-mode dark-mode-toggle:hover {
   }
 
   .main-menu-btn {
-    width: 45px;
+    flex-shrink: 0;
   }
 
   #MSearchCloseImg {
@@ -1270,12 +1306,6 @@ html.dark-mode page-feedback-popup {
   box-shadow: 0 6px 10px 0 rgba(128, 128, 128, 0.1);
 }
 
-@media (hover: hover) and (prefers-color-scheme: dark) {
-  page-feedback>input:hover {
-    filter: brightness(0.7);
-  }
-}
-
 @media (hover: hover) {
   page-feedback>input:hover {
     filter: brightness(2.5);
@@ -1358,3 +1388,11 @@ pre {
   display: none;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

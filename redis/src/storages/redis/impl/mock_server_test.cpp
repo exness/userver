@@ -5,7 +5,6 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include <boost/algorithm/string.hpp>
 
 #include <userver/engine/task/cancel.hpp>
 #include <userver/utest/assert_macros.hpp>
@@ -117,9 +116,9 @@ void MockRedisServerBase::HandleConnection(ConnectionPtr connection) {
 
         void* hiredis_reply = nullptr;
         while (redisReaderGetReply(connection->reader.get(), &hiredis_reply) == REDIS_OK && hiredis_reply) {
-            auto reply = std::make_shared<
-                storages::redis::Reply>("", static_cast<redisReply*>(hiredis_reply), storages::redis::ReplyStatus::kOk);
-            LOG_DEBUG() << "command: " << reply->data.ToDebugString();
+            const storages::redis::Reply
+                reply{"", static_cast<redisReply*>(hiredis_reply), storages::redis::ReplyStatus::kOk};
+            LOG_DEBUG() << "command: " << reply.data.ToDebugString();
 
             OnCommand(connection, reply);
             freeReplyObject(hiredis_reply);
@@ -326,9 +325,9 @@ MockRedisServer::HandlerPtr MockRedisServer::RegisterClusterNodes(
     return handler;
 }
 
-void MockRedisServer::OnCommand(ConnectionPtr connection, std::shared_ptr<storages::redis::Reply> cmd) {
-    ASSERT_TRUE(cmd->data.IsArray());
-    auto array = cmd->data.GetArray();
+void MockRedisServer::OnCommand(ConnectionPtr connection, const storages::redis::Reply& cmd) {
+    ASSERT_TRUE(cmd.data.IsArray());
+    auto array = cmd.data.GetArray();
     ASSERT_GT(array.size(), 0UL);
     ASSERT_TRUE(array[0].IsString());
 
@@ -341,7 +340,7 @@ void MockRedisServer::OnCommand(ConnectionPtr connection, std::shared_ptr<storag
         args.push_back(array[i].GetString());
     }
 
-    auto handler_it = handlers_.find(boost::algorithm::to_lower_copy(command));
+    auto handler_it = handlers_.find(command);
     if (handler_it == handlers_.end()) {
         EXPECT_TRUE(false) << fmt::format("Unknown for {} command {} {}", description_, command, fmt::join(args, " "));
         return;
@@ -359,7 +358,7 @@ void MockRedisServer::RegisterHandlerFunc(
     HandlerFunc handler
 ) {
     const std::lock_guard lock{mutex_};
-    AddHandlerFunc(handlers_[boost::algorithm::to_lower_copy(cmd)], args_prefix, std::move(handler));
+    AddHandlerFunc(handlers_[std::move(cmd)], args_prefix, std::move(handler));
 }
 
 void MockRedisServer::AddHandlerFunc(HandlerNode& root, const std::vector<std::string>& args, HandlerFunc handler) {

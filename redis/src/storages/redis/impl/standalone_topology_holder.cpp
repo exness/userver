@@ -4,6 +4,8 @@
 
 #include <userver/logging/log.hpp>
 
+#include <storages/redis/impl/redis_connection_defaults.hpp>
+
 USERVER_NAMESPACE_BEGIN
 
 namespace storages::redis::impl {
@@ -14,13 +16,15 @@ StandaloneTopologyHolder::StandaloneTopologyHolder(
     const std::string& shard_group_name,
     const Credentials& credentials,
     std::size_t database_index,
-    ConnectionInfo conn
+    ConnectionInfo conn,
+    ConnectionMode connection_mode
 )
     : ev_thread_(sentinel_thread_control),
       redis_thread_pool_(redis_thread_pool),
       shard_group_name_(shard_group_name),
       credentials_(credentials),
       database_index_(database_index),
+      connection_mode_(connection_mode),
       conn_to_create_(conn),
       create_node_watch_(
           ev_thread_,
@@ -55,19 +59,15 @@ void StandaloneTopologyHolder::Stop() {
     node_.Assign(std::nullopt);
 }
 
-bool StandaloneTopologyHolder::WaitReadyOnce(engine::Deadline deadline, WaitConnectedMode mode) {
-    LOG_DEBUG() << "WaitReadyOnce in mode " << ToString(mode);
-    return readiness_event_.WaitUntil(deadline, [this, mode] {
-        return IsReady(HealthCheckParams{mode, 0, 0});
+bool StandaloneTopologyHolder::WaitReadyOnce(engine::Deadline deadline, WaitConnectedMode mode, ConnectionKind kind) {
+    return readiness_event_.WaitUntil(deadline, [this, mode, kind] {
+        return IsReady(HealthCheckParams{mode, 0, 0}, kind);
     }) == engine::FutureStatus::kReady;
 }
 
-bool StandaloneTopologyHolder::IsReady(const HealthCheckParams& params) const {
-    if (!is_nodes_received_) {
-        return false;
-    }
-    auto ptr = topology_.Read();
-    return ptr->IsReady(params);
+bool StandaloneTopologyHolder::IsReady(const HealthCheckParams& params, ConnectionKind kind) const {
+    const auto topology = topology_.Read();
+    return is_nodes_received_.load() && topology->IsReady(params, kind);
 }
 
 rcu::ReadablePtr<ClusterTopology, rcu::ExclusiveRcuTraits> StandaloneTopologyHolder::GetTopology() const {
@@ -78,10 +78,11 @@ void StandaloneTopologyHolder::SendUpdateClusterTopology() {
     LOG_WARNING() << "SendUpdateClusterTopology is not applicable for standalone";
 }
 
-std::shared_ptr<Redis> StandaloneTopologyHolder::GetRedisInstance(const HostPort& host_port) const {
+std::shared_ptr<Redis> StandaloneTopologyHolder::GetRedisInstance(const HostPort& host_port, ConnectionKind kind)
+    const {
     auto node = node_.Read();
     if (node->has_value() && node->value().host_port == host_port) {
-        return std::const_pointer_cast<Redis>(node->value().node->Get());
+        return node->value().node->GetConnection(kind);
     }
 
     return {};
@@ -99,7 +100,7 @@ void StandaloneTopologyHolder::GetStatistics(SentinelStatistics& stats, const Me
 }
 
 void StandaloneTopologyHolder::SetCommandsBufferingSettings(CommandsBufferingSettings settings) {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     if (commands_buffering_settings_ == settings) {
         return;
     }
@@ -111,7 +112,7 @@ void StandaloneTopologyHolder::SetCommandsBufferingSettings(CommandsBufferingSet
 }
 
 void StandaloneTopologyHolder::SetReplicationMonitoringSettings(ReplicationMonitoringSettings settings) {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     monitoring_settings_ = settings;
     auto node = node_.Read();
     if (node->has_value()) {
@@ -120,7 +121,7 @@ void StandaloneTopologyHolder::SetReplicationMonitoringSettings(ReplicationMonit
 }
 
 void StandaloneTopologyHolder::SetRetryBudgetSettings(const utils::RetryBudgetSettings& settings) {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     retry_budget_settings_ = settings;
     auto node = node_.Read();
     if (node->has_value()) {
@@ -129,7 +130,7 @@ void StandaloneTopologyHolder::SetRetryBudgetSettings(const utils::RetryBudgetSe
 }
 
 void StandaloneTopologyHolder::SetConnectionInfo(const std::vector<ConnectionInfoInt>& info_array) {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     if (info_array.size() != 1) {
         throw std::runtime_error("Single connection configuration is supported only");
     }
@@ -142,8 +143,8 @@ void StandaloneTopologyHolder::SetConnectionInfo(const std::vector<ConnectionInf
     create_node_watch_.Send();
 }
 
-boost::signals2::signal<void(TopologyHolderBase::HostPort, Redis::State)>&
-StandaloneTopologyHolder::GetSignalNodeStateChanged() {
+boost::signals2::signal<void(TopologyHolderBase::HostPort, ConnectionKind, Redis::State)>&
+StandaloneTopologyHolder::GetSignalNodeStateChanged() USERVER_IMPL_LIFETIME_BOUND {
     return signal_node_state_change_;
 }
 
@@ -152,9 +153,14 @@ boost::signals2::signal<void(size_t)>& StandaloneTopologyHolder::GetSignalTopolo
 }
 
 std::shared_ptr<RedisConnectionHolder> StandaloneTopologyHolder::CreateRedisInstance(const ConnectionInfoInt& info) {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     LOG_DEBUG() << "Create new redis instance " << info.Fulltext();
-    return RedisConnectionHolder::Create(
+    const auto kind = HasCommands(connection_mode_) ? ConnectionKind::kCommand : ConnectionKind::kSubscription;
+    auto& statistics =
+        kind == ConnectionKind::kCommand
+            ? statistics_holder_.MakeInstanceStats()
+            : statistics_holder_.MakeSubscriptionInstanceStats();
+    auto instance = RedisConnectionHolder::Create(
         ev_thread_,
         redis_thread_pool_,
         shard_group_name_,
@@ -165,13 +171,20 @@ std::shared_ptr<RedisConnectionHolder> StandaloneTopologyHolder::CreateRedisInst
         commands_buffering_settings_.value_or(CommandsBufferingSettings{}),
         monitoring_settings_,
         retry_budget_settings_,
-        statistics_holder_.MakeInstanceStats(),
-        redis::RedisCreationSettings{info.GetConnectionSecurity(), false}
+        statistics,
+        redis::RedisCreationSettings{info.GetConnectionSecurity(), false},
+        Hysteresis::Config{},
+        kDefaultMaxDisconnectTime,
+        kind
     );
+    if (HasCommands(connection_mode_) && HasSubscriptions(connection_mode_)) {
+        instance->EnableSubscriptions(statistics_holder_.MakeSubscriptionInstanceStats());
+    }
+    return instance;
 }
 
 void StandaloneTopologyHolder::CreateNode() {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     LOG_DEBUG() << "Create node started";
 
     // one shard
@@ -190,13 +203,14 @@ void StandaloneTopologyHolder::CreateNode() {
     auto host_port = conn_to_create_.Fulltext();
     auto redis_connection = CreateRedisInstance(conn_to_create_);
     const auto callback_token = GetCallbackToken();
-    redis_connection->signal_state_change.connect([host_port, this, callback_token](redis::RedisState state) {
-        if (!AreCallbacksEnabled(callback_token)) {
-            return;
-        }
-        GetSignalNodeStateChanged()(host_port, state);
-        readiness_event_.Send();
-    });
+    redis_connection->signal_state_change
+        .connect([host_port, this, callback_token](ConnectionKind kind, redis::RedisState state) {
+            if (!AreCallbacksEnabled(callback_token)) {
+                return;
+            }
+            GetSignalNodeStateChanged()(host_port, kind, state);
+            readiness_event_.Send();
+        });
 
     NodesStorage nodes;
     nodes.Insert(host_port, redis_connection);
@@ -216,16 +230,20 @@ void StandaloneTopologyHolder::CreateNode() {
 }
 
 void StandaloneTopologyHolder::UpdateCredentials(const Credentials& credentials) {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     credentials_ = credentials;
+    const auto node = node_.Read();
+    if (node->has_value()) {
+        node->value().node->UpdateCredentials(credentials);
+    }
 }
 
 Credentials StandaloneTopologyHolder::GetCredentials() {
-    UASSERT(ev_thread_.IsInEvThread());
+    UASSERT(ev_thread_.IsCurrentThread());
     return credentials_;
 }
 
-std::string StandaloneTopologyHolder::GetReadinessInfo() const {
+std::string StandaloneTopologyHolder::GetReadinessInfo(ConnectionKind /*kind*/) const {
     return fmt::format("Nodes config parsed: {}.", is_nodes_received_.load());
 }
 

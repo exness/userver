@@ -210,10 +210,13 @@ Example:
 @snippet chaotic/golden_tests/schemas/docs/docs.yaml chaotic docs - type string uuid
 
 
-#### JSON schema Enums
+#### JSON schema enums
 
-A type with an `enum:` list is mapped to a C++ `enum class`. Chaotic generates `Parse`,
-`Serialize`, `Convert`, `TryConvert`, and `operator<<` helpers automatically.
+A string or integer schema with an `enum` list is mapped to a C++ `enum class`.
+Chaotic generates parsing, serialization, `Convert`, `TryConvert`, and
+`operator<<` helpers. Unknown values are rejected by default; `TryConvert` returns
+an empty optional instead of throwing. Serialization helpers require
+`GENERATE_SERIALIZERS`.
 
 Example:
 
@@ -232,6 +235,57 @@ enum class Status {
 Integer enums work the same way with `type: integer` and a numeric `enum:` list.
 
 
+##### Open string enums
+
+Use `x-usrv-open-enum: true` (alias `x-taxi-open-enum`) when a producer can send new strings before readers
+regenerate their models. In this example the schema declares `order` and
+`shipment`. An older reader can also receive `"future_value"` and serialize it
+back as `"future_value"`.
+
+@snippet chaotic/integration_tests/schemas/open_enum.yaml open enum schema
+
+The generated type owns the string. Use @ref utils::OpenEnum::TryKnown to
+dispatch on a named enumerator. An empty optional means this reader does not
+recognize the value. Use @ref utils::OpenEnum::RawView to borrow the original string or
+@ref utils::OpenEnum::RawCopy to take an owning string. The generated
+`Substrategy_Known` enum also has the ordinary enum parsing and serialization API.
+
+@snippet chaotic/integration_tests/tests/render/open_enum.cpp open enum parse
+
+The flag applies to a non-empty string `enum`, both inline and through `$ref`.
+`required` still controls whether the field may be omitted, and `nullable`
+controls whether it may contain `null`. Use `x-usrv-cpp-type` (alias
+`x-taxi-cpp-type`) to supply a custom C++ type with the usual string conversions.
+Chaotic rejects combinations with an enabled fallback, `format`, `minLength`, `maxLength`, or
+`pattern`. When both open-enum and fallback modes are disabled, the enum is
+strict. Deploy readers with open-enum handling before sending new values.
+
+##### String enums with fallback
+
+Set `x-usrv-with-fallback: true` on a non-empty string enum to parse unknown strings
+as its **first value**. Choose a first value that represents an unsupported or
+unknown case, and handle it in application code:
+
+@snippet chaotic/integration_tests/schemas/enum_fallback.yaml enum fallback schema
+
+@snippet chaotic/integration_tests/tests/render/enum_fallback.cpp enum fallback parse
+
+The generated type remains an `enum class`. The original unknown string is
+**not preserved**: serialization, formatting and logging use the first value's
+spelling. The schema's `default` controls missing fields; it does not select the
+fallback. Omitting the flag or setting it to `false` keeps strict parsing.
+
+Fallback applies to DOM parsing (JSON, YAML and YAML config), SAX parsing, string
+`Parse` and `Convert`. `MayParseAs` accepts any string; non-string input remains
+invalid. `TryConvert` still returns an empty optional for unknown strings, so it
+can check whether a value is explicitly listed.
+
+Before enabling fallback in a shared contract, verify support in every consuming
+generator and validator. Tools that ignore the flag may still enforce the standard
+`enum` constraint. Regenerate and deploy readers with fallback handling before the
+producer sends new enum values.
+
+
 #### JSON schema type: array
 
 Array type is mapped to different C++ types depending on `x-usrv-cpp-container` value:
@@ -248,7 +302,27 @@ Array supports the following validators:
 * `maxItems`
 * `uniqueItems`
 
-Example:
+An optional array field can specify a `default` array, either inline or in the array schema it references.
+Chaotic validates the default when generating code and emits a typed C++ initializer. Defaults can contain
+nested arrays and objects. A missing property receives the default. An explicitly supplied array, including
+`[]`, overrides it. An explicit `null` causes a parse error. Only optional fields can use an array schema
+with a default.
+
+The C++ container must support list initialization for array defaults. For example, `std::vector` copies
+elements from its initializer list.
+
+For `oneOf`, the default must match a single alternative or select one with a discriminator. For a custom
+C++ type, Chaotic passes the typed initializer to the type's `Convert` function when the default is used.
+Checks that depend on the result of a custom conversion or container construction run after construction.
+During parsing, failures in these checks and conversions use the input format's parse exception.
+The SAX parser constructs aggregates from their parsed fields. Explicit values bypass the corresponding
+default member initializers. For a hand-written @ref chaotic::Object descriptor, list the fields in C++
+declaration order starting with the first aggregate element. Move unlisted members to the end of the
+aggregate so their default initialization applies.
+
+@snippet chaotic/integration_tests/schemas/object_single_field.yaml chaotic docs - array default
+
+Another array example:
 
 @snippet chaotic/golden_tests/schemas/docs/docs.yaml chaotic docs - type array
 
@@ -256,7 +330,7 @@ Example:
 #### JSON schema type: object
 
 Object type produces a custom structure C++ type. Required fields of C++ type `T` produce C++ fields with the same
-type `T`. Non-required fields of C++ type `T` produce C++ fields with type `std::optional<T>`.
+type `T`. Non-required fields use `std::optional<T>` when no default is specified and `T` when a default is specified.
 
 E.g. the following JSONSchema:
 

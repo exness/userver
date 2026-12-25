@@ -6,9 +6,11 @@
 #include <chrono>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <userver/dynamic_config/value.hpp>
+#include <userver/formats/json/value.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -25,12 +27,16 @@ struct ClientConfig {
     std::chrono::milliseconds timeout{0};
     int retries{1};
     std::string config_url;
+    /// Requested in order if `config_url` fails with a network error, timeout or 5xx.
+    std::vector<std::string> fallback_config_urls;
     bool append_path_to_url{true};
     std::string stage_name;
     bool is_prestable{false};
     std::string circuit;
     /// Ordered service names sent as `service_overrides`. Mutually exclusive with `service`.
     std::vector<std::string> service_overrides;
+    /// Extra top-level JSON fields sent with every request. Names must differ from the standard request fields.
+    std::unordered_map<std::string, formats::json::Value> additional_request_params{};
 };
 
 /// @ingroup userver_clients
@@ -77,7 +83,10 @@ private:
 
     std::string FetchConfigsValues(std::string_view body);
 
+    std::string FetchConfigsValuesFrom(const std::string& url, std::string_view body);
+
     const ClientConfig config_;
+    const std::vector<std::string> urls_;
     clients::http::Client& http_client_;
 };
 

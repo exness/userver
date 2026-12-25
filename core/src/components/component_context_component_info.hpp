@@ -5,6 +5,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 #include <userver/components/component_context.hpp>
@@ -97,8 +98,9 @@ public:
     void OnAllComponentsAreStopping();
 
     void SetStage(ComponentLifetimeStage stage);
-    ComponentLifetimeStage GetStage() const;
-    void WaitStage(ComponentLifetimeStage stage, std::string method_name) const;
+
+    void WaitStage(ComponentLifetimeStage stage, std::string_view method_name, std::string_view waiting_component)
+        const;
 
     std::string GetDependencies() const;
 
@@ -116,7 +118,7 @@ private:
     mutable engine::Mutex mutex_;
     mutable engine::ConditionVariable cv_;
     std::unique_ptr<RawComponentBase> component_;
-    utils::ResourceScopeStorage resource_scopes_;
+    utils::ResourceScopeStorage resource_scopes_{utils::UnsafeManualResourceScopes{}};
     std::set<ComponentInfoRef> it_depends_on_;
     std::set<ComponentInfoRef> depends_on_it_;
     ComponentLifetimeStage stage_ = ComponentLifetimeStage::kNull;

@@ -1,5 +1,8 @@
 #include "min_messenger.hpp"
 
+#include <string_view>
+#include <unordered_set>
+
 #include <userver/chaotic/type_bundle_cpp.hpp>
 
 #include "min_messenger_parsers.ipp"
@@ -7,6 +10,27 @@
 #include "min_messenger_sax_parsers.hpp"
 
 namespace ns {
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1CurrentUser>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("login")) {
+        return false;
+    }
+    if (!value.HasMember("name")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1CurrentUser_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
+}
 
 V1CurrentUser FromJsonString(
     std::string_view json,
@@ -69,19 +93,10 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.token) {
-        vb["token"] =
-            USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<128>, USERVER_NAMESPACE::chaotic::MaxLength<128>>{
-                *value.token
-            };
+        vb["token"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinMaxLength<128, 128>>{ *value.token };
     }
-    vb["login"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.login
-        };
-    vb["name"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-            value.name
-        };
+    vb["login"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.login };
+    vb.EmplaceNocheck("name", value.name);
 
     return vb.ExtractValue();
 }
@@ -99,7 +114,7 @@ void WriteToStream(
 
     if (value.token && hide_field_name != "token") {
         sw.Key("token");
-        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<128>, USERVER_NAMESPACE::chaotic::MaxLength<128>>{
+        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinMaxLength<128, 128>>{
             *value.token
         }, sw);
     }
@@ -115,6 +130,33 @@ void WriteToStream(
             value.name
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelMessage>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("id")) {
+        return false;
+    }
+    if (!value.HasMember("timestamp")) {
+        return false;
+    }
+    if (!value.HasMember("message")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelMessage_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelMessage FromJsonString(
@@ -178,22 +220,10 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.id
-        };
-    vb["timestamp"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-            value.timestamp
-        };
-    vb["message"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<1>>{
-            value.message
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb.EmplaceNocheck("id", value.id);
+    vb.EmplaceNocheck("timestamp", value.timestamp);
+    vb["message"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<1>>{ value.message };
 
     return vb.ExtractValue();
 }
@@ -233,6 +263,27 @@ void WriteToStream(
             value.message
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelMessageByTimestampRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("channel_id")) {
+        return false;
+    }
+    if (!value.HasMember("from")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelMessageByTimestampRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelMessageByTimestampRequest FromJsonString(
@@ -295,19 +346,10 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["channel_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.channel_id
-        };
-    vb["from"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-            value.from
-        };
+    vb.EmplaceNocheck("channel_id", value.channel_id);
+    vb.EmplaceNocheck("from", value.from);
     if (value.to) {
-        vb["to"] =
-            USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-                *value.to
-            };
+        vb.EmplaceNocheck("to", *value.to);
     }
 
     return vb.ExtractValue();
@@ -342,6 +384,24 @@ void WriteToStream(
             *value.to
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelMessageByTimestampResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("messages")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelMessageByTimestampResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelMessageByTimestampResponse FromJsonString(
@@ -402,10 +462,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["messages"] =
-        USERVER_NAMESPACE::chaotic::Array<USERVER_NAMESPACE::chaotic::Primitive<::ns::V1ChannelMessage>, std::vector<::ns::V1ChannelMessage>>{
-            value.messages
-        };
+    vb["messages"] = USERVER_NAMESPACE::chaotic::Array<USERVER_NAMESPACE::chaotic::Primitive<::ns::V1ChannelMessage>, std::vector<::ns::V1ChannelMessage>>{ value.messages };
 
     return vb.ExtractValue();
 }
@@ -427,6 +484,30 @@ void WriteToStream(
             value.messages
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelMessageNewRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("channel_id")) {
+        return false;
+    }
+    if (!value.HasMember("message")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelMessageNewRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelMessageNewRequest FromJsonString(
@@ -489,18 +570,9 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["channel_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.channel_id
-        };
-    vb["message"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<1>>{
-            value.message
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb.EmplaceNocheck("channel_id", value.channel_id);
+    vb["message"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<1>>{ value.message };
 
     return vb.ExtractValue();
 }
@@ -534,6 +606,24 @@ void WriteToStream(
             value.message
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelMessageNewResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("message_id")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelMessageNewResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelMessageNewResponse FromJsonString(
@@ -594,10 +684,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["message_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.message_id
-        };
+    vb.EmplaceNocheck("message_id", value.message_id);
 
     return vb.ExtractValue();
 }
@@ -619,6 +706,27 @@ void WriteToStream(
             value.message_id
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelNotificationListRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("channel_id")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelNotificationListRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelNotificationListRequest FromJsonString(
@@ -680,14 +788,8 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["channel_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.channel_id
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb.EmplaceNocheck("channel_id", value.channel_id);
 
     return vb.ExtractValue();
 }
@@ -715,6 +817,24 @@ void WriteToStream(
             value.channel_id
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelNotificationListResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("notifications")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelNotificationListResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelNotificationListResponse FromJsonString(
@@ -775,10 +895,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["notifications"] =
-        USERVER_NAMESPACE::chaotic::Array<USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>, std::vector<std::int64_t>>{
-            value.notifications
-        };
+    vb["notifications"] = USERVER_NAMESPACE::chaotic::Array<USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>, std::vector<std::int64_t>>{ value.notifications };
 
     return vb.ExtractValue();
 }
@@ -800,6 +917,30 @@ void WriteToStream(
             value.notifications
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelNotificationNewRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("channel_id")) {
+        return false;
+    }
+    if (!value.HasMember("message_id")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelNotificationNewRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelNotificationNewRequest FromJsonString(
@@ -863,23 +1004,11 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["channel_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.channel_id
-        };
-    vb["message_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.message_id
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb.EmplaceNocheck("channel_id", value.channel_id);
+    vb.EmplaceNocheck("message_id", value.message_id);
     if (value.other_user_login) {
-        vb["other_user_login"] =
-            USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-                *value.other_user_login
-            };
+        vb["other_user_login"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ *value.other_user_login };
     }
 
     return vb.ExtractValue();
@@ -920,6 +1049,21 @@ void WriteToStream(
             *value.other_user_login
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1ChannelNotificationNewResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1ChannelNotificationNewResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1ChannelNotificationNewResponse FromJsonString(
@@ -995,6 +1139,37 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1Error::Details>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    return true;
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1Error>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("code")) {
+        return false;
+    }
+    if (!value.HasMember("message")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1Error_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1Error FromJsonString(
@@ -1103,19 +1278,10 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["code"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-            value.code
-        };
-    vb["message"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-            value.message
-        };
+    vb.EmplaceNocheck("code", value.code);
+    vb.EmplaceNocheck("message", value.message);
     if (value.details) {
-        vb["details"] =
-            USERVER_NAMESPACE::chaotic::Primitive<::ns::V1Error::Details>{
-                *value.details
-            };
+        vb["details"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1Error::Details>{ *value.details };
     }
 
     return vb.ExtractValue();
@@ -1132,7 +1298,11 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
+            std::unordered_set<std::string_view> emitted_fields;
     for (const auto& [field_key, field_value]: USERVER_NAMESPACE::formats::common::Items(value.extra)) {
+        if (emitted_fields.contains(field_key)) {
+            continue;
+        }
         sw.Key(field_key);
         WriteToStream(field_value, sw);
     }
@@ -1167,6 +1337,30 @@ void WriteToStream(
             *value.details
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1File>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("login")) {
+        return false;
+    }
+    if (!value.HasMember("filename")) {
+        return false;
+    }
+    if (!value.HasMember("content")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1File_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1File FromJsonString(
@@ -1229,18 +1423,9 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["login"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.login
-        };
-    vb["filename"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>, USERVER_NAMESPACE::chaotic::MaxLength<256>>{
-            value.filename
-        };
-    vb["content"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-            value.content
-        };
+    vb["login"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.login };
+    vb["filename"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinMaxLength<3, 256>>{ value.filename };
+    vb.EmplaceNocheck("content", value.content);
 
     return vb.ExtractValue();
 }
@@ -1264,7 +1449,7 @@ void WriteToStream(
     }
     if (hide_field_name != "filename") {
         sw.Key("filename");
-        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>, USERVER_NAMESPACE::chaotic::MaxLength<256>>{
+        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinMaxLength<3, 256>>{
             value.filename
         }, sw);
     }
@@ -1274,6 +1459,27 @@ void WriteToStream(
             value.content
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1FileByUriRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("uri")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1FileByUriRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1FileByUriRequest FromJsonString(
@@ -1335,14 +1541,8 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["uri"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.uri
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb["uri"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.uri };
 
     return vb.ExtractValue();
 }
@@ -1370,6 +1570,27 @@ void WriteToStream(
             value.uri
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1FileNewResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("uri")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1FileNewResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1FileNewResponse FromJsonString(
@@ -1431,14 +1652,8 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["uri"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.uri
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb["uri"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.uri };
 
     return vb.ExtractValue();
 }
@@ -1466,6 +1681,47 @@ void WriteToStream(
             value.uri
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1LikeTriggerRequest::Animation>)
+{
+    return value.IsString() &&
+        TryConvert(value.As<std::string>(), USERVER_NAMESPACE::chaotic::convert::To<V1LikeTriggerRequest::Animation>{}).has_value();
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1LikeTriggerRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("idempotency_token")) {
+        return false;
+    }
+    if (!value.HasMember("channel_id")) {
+        return false;
+    }
+    if (!value.HasMember("message_id")) {
+        return false;
+    }
+    if (!value.HasMember("animation")) {
+        return false;
+    }
+    if (!USERVER_NAMESPACE::formats::parse::MayParseAs<::ns::V1LikeTriggerRequest::Animation>(value["animation"])) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1LikeTriggerRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1LikeTriggerRequest FromJsonString(
@@ -1500,7 +1756,7 @@ USERVER_NAMESPACE::logging::LogHelper& operator<<(
     USERVER_NAMESPACE::logging::LogHelper& lh,
     const V1LikeTriggerRequest::Animation& value)
 {
-    return lh << ToString(value);
+    return lh << ToStringView(value);
 }
 
 USERVER_NAMESPACE::logging::LogHelper& operator<<(
@@ -1579,7 +1835,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     const V1LikeTriggerRequest::Animation& value,
     USERVER_NAMESPACE::formats::serialize::To<USERVER_NAMESPACE::formats::json::Value>)
 {
-    return USERVER_NAMESPACE::formats::json::ValueBuilder(ToString(value)).ExtractValue();
+    return USERVER_NAMESPACE::formats::json::ValueBuilder(ToStringView(value)).ExtractValue();
 }
 
 USERVER_NAMESPACE::formats::json::Value Serialize(
@@ -1588,26 +1844,11 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["idempotency_token"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<16>, USERVER_NAMESPACE::chaotic::MaxLength<256>>{
-            value.idempotency_token
-        };
-    vb["channel_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.channel_id
-        };
-    vb["message_id"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::int64_t>{
-            value.message_id
-        };
-    vb["animation"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1LikeTriggerRequest::Animation>{
-            value.animation
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb["idempotency_token"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinMaxLength<16, 256>>{ value.idempotency_token };
+    vb.EmplaceNocheck("channel_id", value.channel_id);
+    vb.EmplaceNocheck("message_id", value.message_id);
+    vb["animation"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1LikeTriggerRequest::Animation>{ value.animation };
 
     return vb.ExtractValue();
 }
@@ -1643,7 +1884,7 @@ void WriteToStream(
     }
     if (hide_field_name != "idempotency_token") {
         sw.Key("idempotency_token");
-        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<16>, USERVER_NAMESPACE::chaotic::MaxLength<256>>{
+        WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinMaxLength<16, 256>>{
             value.idempotency_token
         }, sw);
     }
@@ -1667,12 +1908,37 @@ void WriteToStream(
     }
 }
 
-std::string ToString(V1LikeTriggerRequest::Animation value) {
+USERVER_NAMESPACE::utils::StringLiteral ToStringView(V1LikeTriggerRequest::Animation value) {
     const auto result = k__ns__V1LikeTriggerRequest__Animation_Mapping.TryFindByFirst(value);
     if (result.has_value()) {
-            return std::string{*result};
+        return *result;
     }
     throw std::runtime_error(fmt::format("Invalid enum value: {}", static_cast<int>(value)));
+}
+
+std::string ToString(V1LikeTriggerRequest::Animation value) {
+    return std::string{ToStringView(value)};
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserAuthorizationRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("login")) {
+        return false;
+    }
+    if (!value.HasMember("password")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1UserAuthorizationRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1UserAuthorizationRequest FromJsonString(
@@ -1734,14 +2000,8 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["login"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.login
-        };
-    vb["password"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<6>>{
-            value.password
-        };
+    vb["login"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.login };
+    vb["password"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<6>>{ value.password };
 
     return vb.ExtractValue();
 }
@@ -1769,6 +2029,24 @@ void WriteToStream(
             value.password
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserAuthorizationResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1UserAuthorizationResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1UserAuthorizationResponse FromJsonString(
@@ -1829,10 +2107,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
 
     return vb.ExtractValue();
 }
@@ -1854,6 +2129,36 @@ void WriteToStream(
             value.current_user
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserRegistrationRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("login")) {
+        return false;
+    }
+    if (!value.HasMember("name")) {
+        return false;
+    }
+    if (!value.HasMember("email")) {
+        return false;
+    }
+    if (!value.HasMember("phone")) {
+        return false;
+    }
+    if (!value.HasMember("password")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1UserRegistrationRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1UserRegistrationRequest FromJsonString(
@@ -1918,26 +2223,11 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["login"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.login
-        };
-    vb["name"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<1>>{
-            value.name
-        };
-    vb["email"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.email
-        };
-    vb["phone"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.phone
-        };
-    vb["password"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<6>>{
-            value.password
-        };
+    vb["login"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.login };
+    vb["name"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<1>>{ value.name };
+    vb["email"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.email };
+    vb["phone"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.phone };
+    vb["password"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<6>>{ value.password };
 
     return vb.ExtractValue();
 }
@@ -1983,6 +2273,16 @@ void WriteToStream(
             value.password
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserStatus>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    return true;
 }
 
 V1UserStatus FromJsonString(
@@ -2059,10 +2359,35 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
+            std::unordered_set<std::string_view> emitted_fields;
     for (const auto& [field_key, field_value]: USERVER_NAMESPACE::formats::common::Items(value.extra)) {
+        if (emitted_fields.contains(field_key)) {
+            continue;
+        }
         sw.Key(field_key);
         WriteToStream(field_value, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserStatusByLoginRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("login")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1UserStatusByLoginRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1UserStatusByLoginRequest FromJsonString(
@@ -2124,14 +2449,8 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["login"] =
-        USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{
-            value.login
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb["login"] = USERVER_NAMESPACE::chaotic::Primitive<std::string, USERVER_NAMESPACE::chaotic::MinLength<3>>{ value.login };
 
     return vb.ExtractValue();
 }
@@ -2159,6 +2478,24 @@ void WriteToStream(
             value.login
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserStatusByLoginResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("status")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1UserStatusByLoginResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1UserStatusByLoginResponse FromJsonString(
@@ -2219,10 +2556,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["status"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1UserStatus>{
-            value.status
-        };
+    vb["status"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1UserStatus>{ value.status };
 
     return vb.ExtractValue();
 }
@@ -2244,6 +2578,27 @@ void WriteToStream(
             value.status
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserStatusUpdateRequest>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    if (!value.HasMember("current_user")) {
+        return false;
+    }
+    if (!value.HasMember("status")) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1UserStatusUpdateRequest_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1UserStatusUpdateRequest FromJsonString(
@@ -2305,14 +2660,8 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["current_user"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{
-            value.current_user
-        };
-    vb["status"] =
-        USERVER_NAMESPACE::chaotic::Primitive<::ns::V1UserStatus>{
-            value.status
-        };
+    vb["current_user"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1CurrentUser>{ value.current_user };
+    vb["status"] = USERVER_NAMESPACE::chaotic::Primitive<::ns::V1UserStatus>{ value.status };
 
     return vb.ExtractValue();
 }
@@ -2340,6 +2689,21 @@ void WriteToStream(
             value.status
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<V1UserStatusUpdateResponse>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__V1UserStatusUpdateResponse_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 V1UserStatusUpdateResponse FromJsonString(
@@ -2420,6 +2784,6 @@ void WriteToStream(
 }  // namespace ns
 
 fmt::format_context::iterator fmt::formatter<ns::V1LikeTriggerRequest::Animation>::format(const ns::V1LikeTriggerRequest::Animation& value, fmt::format_context& ctx) const {
-    return fmt::format_to(ctx.out(), "{}", ToString(value));
+    return fmt::format_to(ctx.out(), "{}", ToStringView(value));
 }
 

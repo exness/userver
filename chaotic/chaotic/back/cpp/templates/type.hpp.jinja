@@ -30,16 +30,24 @@
         {% endfilter %}
 
         {%- set ns = namespace(requires_newlines=false) %}
-        {% for field in type.fields.values() if field.get_default() != '' %}
+        {% for field in type.fields.values() if field.default_getter or field.get_default() != '' %}
             {% set ns.requires_newlines = true %}
+            {% if field.default_getter %}
+            static {{ field.cpp_field_type() }} {{ field.default_getter }}();
+            {% else %}
             static constexpr auto kFieldDefault{{ field.cpp_field_name() }} = {{ field.get_default_raw() }};
+            {% endif %}
         {% endfor %}
         {% if ns.requires_newlines %}
 
         {% endif %}
 
         {%- for field in type.fields.values() %}
+            {% if field.default_getter %}
+            {{ field.cpp_field_type() }} {{ field.cpp_field_name() }} = {{ field.default_getter }}();
+            {% else %}
             {{ field.cpp_field_type() }} {{ field.cpp_field_name() }}{ {{- field.get_default() -}} };
+            {% endif %}
         {% endfor %}
         {% if type.extra_type %}
             {{ extra_cpp_type(type) }} extra{};
@@ -68,6 +76,8 @@
         {% endfor %}
         };
 
+    {% elif type.get_py_type() == 'CppOpenEnum' %}
+        {{- _generate_type(type.known) -}}
     {% elif type.get_py_type() == 'CppStringEnum' %}
         enum class {{ type.cpp_local_name() }} {
         {% for item in type.enums %}
@@ -128,7 +138,7 @@
             "{{ type.property_name }}",
             {{ userver }}::utils::TrivialSet(
                 [](auto selector) {
-                    return selector().template Type<std::string_view>()
+                    return selector().template Type<{{ userver }}::utils::StringLiteral>()
                       {% for var_name in type.variants %}
                         .Case("{{ var_name }}")
                       {% endfor %}
@@ -178,7 +188,7 @@
         static constexpr auto k{{ type.validators.prefix }}ExclusiveMaximum = {{ type.validators.exclusiveMax }};
     {% endif %}
     {% if type.validators.pattern %}
-        static constexpr std::string_view k{{ type.validators.prefix }}Pattern = R"--({{ type.validators.pattern }})--";
+        static constexpr {{ userver }}::utils::StringLiteral k{{ type.validators.prefix }}Pattern = R"--({{ type.validators.pattern }})--";
     {% endif %}
 {% endmacro %}
 
@@ -241,6 +251,20 @@
     {% endif %}
 {% endmacro %}
 
+{% macro _generate_may_parse_declaration(type) %}
+    {#- handle subtypes -#}
+    {% for schema in type.subtypes() %}
+        {{- _generate_may_parse_declaration(schema) }}
+    {% endfor %}
+
+    {% if type.need_dom_parser() and type.get_py_type() in ('CppStruct', 'CppIntEnum', 'CppStringEnum') %}
+        bool MayParseAs(
+            const {{ userver }}::formats::json::Value& value,
+            {{ userver }}::formats::parse::To<{{ shortest_cpp_name(type) }}>);
+
+    {% endif %}
+{% endmacro %}
+
 {% macro _generate_string_parser_declaration(type) %}
     {#- handle subtypes -#}
     {% for schema in type.subtypes() %}
@@ -290,6 +314,7 @@
 
     {% if type.get_py_type() in ['CppIntEnum', 'CppStringEnum'] %}
         std::string ToString({{ shortest_cpp_name(type) }} value);
+        {{ userver }}::utils::StringLiteral ToStringView({{ shortest_cpp_name(type) }} value);
     {% endif %}
 {% endmacro %}
 
@@ -331,6 +356,8 @@
     {% endfor %}
 
     {% if has_json_parse(parse_formats) %}
+        {{- _generate_may_parse_declaration(type) }}
+
         {{- _generate_from_json_string_declaration(type) }}
 
         {% if generate_serializer %}

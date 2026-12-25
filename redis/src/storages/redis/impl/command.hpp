@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include <userver/logging/log_extra.hpp>
 #include <userver/storages/redis/fwd.hpp>
 
@@ -27,6 +29,8 @@ struct Command {
 
     const std::string& GetName() const { return name; }
 
+    bool IsTargetedUnsubscribe() const;
+
     void ResetStartHandlingTime() { start_handling_time = std::chrono::steady_clock::now(); }
 
     std::chrono::steady_clock::time_point GetStartHandlingTime() const { return start_handling_time; }
@@ -45,6 +49,7 @@ struct Command {
     size_t instance_idx = 0;
     uint32_t invoke_counter = 0;
     int counter = 0;
+    bool account_in_retry_budget = true;
     const bool asking = false;
     const bool redirected = false;
     const bool read_only = false;

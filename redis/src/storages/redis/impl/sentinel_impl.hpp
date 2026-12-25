@@ -1,6 +1,7 @@
 #pragma once
 #include <chrono>
 #include <limits>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -14,9 +15,12 @@
 #include <userver/dynamic_config/source.hpp>
 #include <userver/engine/deadline.hpp>
 #include <userver/engine/impl/condition_variable_any.hpp>
+#include <userver/rcu/fwd.hpp>
 #include <userver/utils/retry_budget.hpp>
 #include <userver/utils/swappingsmart.hpp>
+#include <userver/utils/token_bucket.hpp>
 
+#include <storages/redis/impl/connection_kind.hpp>
 #include <storages/redis/impl/keyshard.hpp>
 #include <storages/redis/impl/redis_group.hpp>
 #include <storages/redis/impl/redis_stats.hpp>
@@ -35,6 +39,8 @@ class PeriodicWatcher;
 }
 
 namespace storages::redis::impl {
+
+class ClusterTopology;
 class TopologyHolderBase;
 
 class SentinelImpl {
@@ -74,16 +80,20 @@ public:
     );
     ~SentinelImpl();
 
+    rcu::ReadablePtr<ClusterTopology, rcu::ExclusiveRcuTraits> GetTopology() const;
+
     std::unordered_map<ServerId, size_t, ServerIdHasher> GetAvailableServersWeighted(
         size_t shard_idx,
         bool with_master,
         const CommandControl& cc /*= {}*/
     ) const;
 
-    void WaitConnectedDebug(bool allow_empty_slaves);
+    bool BalancesSubscriptionsByLoad() const { return balance_subscriptions_by_load_; }
 
-    void WaitConnectedOnce(RedisWaitConnected wait_connected);
-    bool IsReady(const HealthCheckParams& params) const;
+    void WaitConnectedDebug(bool allow_empty_slaves, ConnectionKind kind = ConnectionKind::kCommand);
+
+    void WaitConnectedOnce(RedisWaitConnected wait_connected, ConnectionKind kind = ConnectionKind::kCommand);
+    bool IsReady(const HealthCheckParams& params, ConnectionKind kind = ConnectionKind::kCommand) const;
 
     void ForceUpdateHosts();
 
@@ -114,6 +124,7 @@ private:
     void Init();  // used from constructor
 
     void AsyncCommandFailed(const SentinelCommand& scommand);
+    void RequestSentinelTopologyUpdate();
     bool EnqueueCommand(SentinelCommand command);
     bool StartClosingCommandQueue();
     void WaitForCommandProducers() const noexcept;
@@ -133,7 +144,9 @@ private:
     void ProcessWaitingCommandsOnStop();
 
     std::unique_ptr<TopologyHolderBase> topology_holder_;
+    std::optional<utils::TokenBucket> topology_refresh_limit_;
     const KeyShardFactory key_shard_factory_;
+    const bool balance_subscriptions_by_load_;
     const std::unique_ptr<KeyShard> key_shard_;
     std::atomic<int> publish_shard_{0};
 

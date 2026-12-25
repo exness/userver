@@ -2,6 +2,7 @@
 file emission introduced to fix the missing-file error when a schema has no
 C++ types (e.g. empty components section)."""
 
+import json
 import pathlib
 import re
 
@@ -9,6 +10,7 @@ from chaotic_openapi.back.cpp.client import output as client_output
 from chaotic_openapi.back.cpp.client import renderer
 from chaotic_openapi.back.cpp.client import translator
 from chaotic_openapi.front import parser as front_parser
+from chaotic_openapi.front import ref_resolver
 
 
 def _make_spec(
@@ -140,7 +142,8 @@ def test_qos_header_does_not_register_empty_config():
     assert 'include/clients/test_client/qos.hpp' not in paths
 
 
-def test_qos_config_without_schema_hash_uses_legacy_constructor():
+def test_qos_config_without_schema_hash_uses_explicit_tag():
+    """QoS keys explicitly opt out of schema metadata when no hash is supplied."""
     spec = _make_spec(EMPTY_SCHEMA, dynamic_config='TEST_CLIENT_QOS')
     outputs = renderer.render(spec, _make_context())
     by_path = {output.rel_path: output for output in outputs}
@@ -148,10 +151,13 @@ def test_qos_config_without_schema_hash_uses_legacy_constructor():
     qos = by_path['include/clients/test_client/qos.hpp'].content
     assert '"TEST_CLIENT_QOS"' in qos
     assert 'DefaultAsJsonString{"{}"},' in qos
-    assert 'SchemaHash{' not in qos
+    assert 'NoSchemaHash{},' in qos
+    assert qos.index('NoSchemaHash{},') > qos.index('DefaultAsJsonString{"{}"},')
+    assert 'dynamic_config::SchemaHash{' not in qos
 
 
 def test_qos_config_preserves_opaque_schema_hash():
+    """QoS keys with a supplied opaque hash use the schema-bearing constructor."""
     spec = _make_spec(
         EMPTY_SCHEMA,
         dynamic_config='TEST_CLIENT_QOS',
@@ -163,6 +169,7 @@ def test_qos_config_preserves_opaque_schema_hash():
     qos = by_path['include/clients/test_client/qos.hpp'].content
     assert '"TEST_CLIENT_QOS"' in qos
     assert 'SchemaHash{"opaque-schema-hash"}' in qos
+    assert 'NoSchemaHash' not in qos
 
 
 def test_qos_header_direct_includes_are_declared_in_build_metadata():
@@ -191,3 +198,27 @@ def test_qos_header_direct_includes_are_declared_in_build_metadata():
 
         assert rendered_includes
         assert rendered_includes <= declared_includes, rendered_includes - declared_includes
+
+
+def test_array_default_does_not_add_openapi_dependencies(tmp_path):
+    root = tmp_path / 'a.yaml'
+    dependency = tmp_path / 'z.yaml'
+    schema = {
+        'components': {
+            'schemas': {
+                'Records': {
+                    'type': 'array',
+                    'items': {'$ref': 'z.yaml#/components/schemas/Record'},
+                    'default': [{'$ref': 'missing.yaml#/literal', 'x-usrv-cpp-type': 'fake::Type'}],
+                },
+            },
+        },
+    }
+    root.write_text(json.dumps(schema))
+
+    assert [path for path, _ in ref_resolver.sort_openapis({str(root): schema, str(dependency): {}})] == [
+        str(dependency),
+        str(root),
+    ]
+    assert client_output.extract_includes('test', root, tmp_path) == ['clients/test/z.hpp']
+    assert client_output.external_libraries(str(tmp_path)) == client_output.External(libraries=[], userver_modules=[])

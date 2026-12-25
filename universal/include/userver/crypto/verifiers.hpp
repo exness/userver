@@ -56,6 +56,7 @@ private:
 /// @name Verifies HMAC SHA MAC.
 /// @{
 using VerifierHs1 = HmacShaVerifier<DigestSize::k160>;
+/// @brief Verifies HMAC-SHA256 signatures using a shared secret.
 using VerifierHs256 = HmacShaVerifier<DigestSize::k256>;
 using VerifierHs384 = HmacShaVerifier<DigestSize::k384>;
 using VerifierHs512 = HmacShaVerifier<DigestSize::k512>;
@@ -86,6 +87,8 @@ private:
 
 /// @name Verifies RSASSA signature using SHA-2 and PKCS1 padding.
 /// @{
+
+/// @brief Verifies RSA signatures using SHA-256 and PKCS#1 v1.5 padding.
 using VerifierRs256 = DsaVerifier<DsaType::kRsa, DigestSize::k256>;
 using VerifierRs384 = DsaVerifier<DsaType::kRsa, DigestSize::k384>;
 using VerifierRs512 = DsaVerifier<DsaType::kRsa, DigestSize::k512>;
@@ -95,6 +98,7 @@ using VerifierRs512 = DsaVerifier<DsaType::kRsa, DigestSize::k512>;
 ///
 /// OpenSSL generates ECDSA signatures in ASN.1/DER format, RFC7518 specifies
 /// signature as a concatenation of zero-padded big-endian `(R, S)` values.
+/// The signature must contain exactly 64 bytes for ES256, 96 for ES384, or 132 for ES512.
 /// @{
 using VerifierEs256 = DsaVerifier<DsaType::kEc, DigestSize::k256>;
 using VerifierEs384 = DsaVerifier<DsaType::kEc, DigestSize::k384>;
@@ -124,7 +128,8 @@ public:
     /// Input encoding
     enum class InForm { kDer, kPem, kSMime };
 
-    /// Constructor from certificate
+    /// Constructor from certificate. Only this certificate is used to verify
+    /// signatures, certificates embedded into the message are ignored.
     CmsVerifier(Certificate certificate);
 
     ~CmsVerifier() override;

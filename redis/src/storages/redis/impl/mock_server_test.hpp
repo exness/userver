@@ -22,6 +22,7 @@
 #include <storages/redis/impl/redis.hpp>
 #include <userver/storages/redis/base.hpp>
 #include <userver/storages/redis/reply.hpp>
+#include <userver/utils/str_icase.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -53,8 +54,8 @@ protected:
 
     virtual void OnDisconnected(ConnectionPtr /*connection*/) {}
 
-    virtual void OnCommand(ConnectionPtr /*connection*/, std::shared_ptr<storages::redis::Reply> cmd) {
-        LOG_DEBUG() << "Got command: " << cmd->data.ToDebugString();
+    virtual void OnCommand(ConnectionPtr /*connection*/, const storages::redis::Reply& cmd) {
+        LOG_DEBUG() << "Got command: " << cmd.data.ToDebugString();
     }
 
 private:
@@ -81,6 +82,8 @@ public:
     ~MockRedisServer() override;
 
     using HandlerFunc = std::function<void(ConnectionPtr, const std::vector<std::string>&)>;
+
+    void RegisterHandlerFunc(std::string cmd, const std::vector<std::string>& args_prefix, HandlerFunc handler);
 
     class Handler;
     using HandlerPtr = std::shared_ptr<Handler>;
@@ -132,7 +135,7 @@ public:
     bool WaitForFirstPingReply(const std::chrono::duration<Rep, Period>& duration) const;
 
 protected:
-    void OnCommand(ConnectionPtr connection, std::shared_ptr<storages::redis::Reply> cmd) override;
+    void OnCommand(ConnectionPtr connection, const storages::redis::Reply& cmd) override;
 
 private:
     struct CommonMasterSlaveInfo;
@@ -141,8 +144,6 @@ private:
         std::map<std::string, HandlerNode> next_arg;
         HandlerFunc handler;
     };
-
-    void RegisterHandlerFunc(std::string cmd, const std::vector<std::string>& args_prefix, HandlerFunc handler);
 
     static void AddHandlerFunc(HandlerNode& root, const std::vector<std::string>& args, HandlerFunc handler);
 
@@ -160,7 +161,7 @@ private:
 
     const std::string description_;
     engine::Mutex mutex_;
-    std::unordered_map<std::string, HandlerNode> handlers_;
+    std::unordered_map<std::string, HandlerNode, utils::StrIcaseHash, utils::StrIcaseEqual> handlers_;
     HandlerPtr ping_handler_;
 };
 

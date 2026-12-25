@@ -1,5 +1,10 @@
 #pragma once
 
+#include <optional>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
 #include <userver/chaotic/array.hpp>
 #include <userver/chaotic/object.hpp>
 #include <userver/chaotic/oneof_with_discriminator.hpp>
@@ -11,7 +16,9 @@
 #include <userver/chaotic/variant.hpp>
 #include <userver/chaotic/with_type.hpp>
 #include <userver/formats/json/parser/dummy_parser.hpp>
+#include <userver/formats/json/parser/nullable_item_parser.hpp>
 #include <userver/formats/json/parser/parser_json.hpp>
+#include <userver/formats/json/parser/typed_parser.hpp>
 #include <userver/utils/box.hpp>
 #include <userver/utils/constexpr_indices.hpp>
 #include <userver/utils/overloaded.hpp>
@@ -101,10 +108,11 @@ private:
     formats::json::parser::Subscriber<ResultType>* subscriber_{nullptr};
 };
 
-template <typename T, typename ResultType = TypeOfDescriptor<T>>
-class RefParser final : private formats::json::parser::Subscriber<ResultType> {
+template <typename T, typename ItemType = TypeOfDescriptor<T>>
+class RefParser final : private formats::json::parser::Subscriber<ItemType> {
 public:
     using Subparser = chaotic::sax::Parser<T>;
+    using ResultType = utils::Box<ItemType>;
 
     RefParser()
         : parser_(std::make_unique<Subparser>())
@@ -112,18 +120,23 @@ public:
         parser_->Subscribe(*this);
     }
 
+    ~RefParser() noexcept;
+
     void Reset() { parser_->Reset(); }
 
-    void Subscribe(formats::json::parser::Subscriber<utils::Box<ResultType>>& subscriber) { subscriber_ = &subscriber; }
+    void Subscribe(formats::json::parser::Subscriber<ResultType>& subscriber) { subscriber_ = &subscriber; }
 
     formats::json::parser::BaseParser& GetParser() { return parser_->GetParser(); }
 
-    void OnSend(ResultType&& value) override { subscriber_->OnSend(utils::Box<ResultType>(std::move(value))); }
+    void OnSend(ItemType&& value) override { subscriber_->OnSend(ResultType(std::move(value))); }
 
 private:
     std::unique_ptr<Subparser> parser_;
-    formats::json::parser::Subscriber<utils::Box<ResultType>>* subscriber_{nullptr};
+    formats::json::parser::Subscriber<ResultType>* subscriber_{nullptr};
 };
+
+template <typename T, typename ItemType>
+RefParser<T, ItemType>::~RefParser() noexcept = default;
 
 template <typename T>
 class JsonDomParser final : private formats::json::parser::Subscriber<formats::json::Value> {
@@ -152,6 +165,15 @@ private:
 
 template <typename T>
 sax::Parser<T> ParserOf(Type<Primitive<T>>);
+
+template <typename T>
+auto ParserOf(Type<std::optional<T>>)
+{
+    using ValueParser = sax::Parser<T>;
+    using NullableParser =
+        formats::json::parser::NullableItemParser<std::optional<typename ValueParser::ResultType>, ValueParser>;
+    return JoinedParser<NullableParser, ValueParser>{};
+}
 
 template <const auto& Value>
 impl::JsonDomParser<ConstValue<Value>> ParserOf(Type<ConstValue<Value>>);
@@ -190,7 +212,7 @@ auto ParserOf(Type<chaotic::Array<ItemDescriptor, ArrayType, Validator0, Validat
 }
 
 template <typename StructType, typename Unknown, typename... Fields>
-sax::impl::ObjectParser<StructType, Unknown, Fields...> ParserOf(Type<Object<StructType, Unknown, Fields...>>);
+impl::ObjectParser<StructType, Unknown, Fields...> ParserOf(Type<Object<StructType, Unknown, Fields...>>);
 
 // TODO: can be optimized to avoid DOM
 template <const auto* Settings, typename... T>

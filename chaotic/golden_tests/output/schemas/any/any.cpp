@@ -8,6 +8,21 @@
 
 namespace ns {
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<ObjectWithRawJsonField>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__ObjectWithRawJsonField_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ObjectWithRawJsonField FromJsonString(
     std::string_view json,
     USERVER_NAMESPACE::formats::parse::To<ObjectWithRawJsonField>)
@@ -66,10 +81,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
 {
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
-    vb["inner_object"] =
-        USERVER_NAMESPACE::formats::json::RawString{
-            value.inner_object
-        };
+    vb["inner_object"] = USERVER_NAMESPACE::formats::json::RawString{ value.inner_object };
 
     return vb.ExtractValue();
 }
@@ -91,6 +103,21 @@ void WriteToStream(
             value.inner_object
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<WithAnyField>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__WithAnyField_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 WithAnyField FromJsonString(
@@ -152,10 +179,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.payload) {
-        vb["payload"] =
-            USERVER_NAMESPACE::formats::json::Value{
-                *value.payload
-            };
+        vb["payload"] = USERVER_NAMESPACE::formats::json::Value{ *value.payload };
     }
 
     return vb.ExtractValue();
@@ -181,3 +205,4 @@ void WriteToStream(
 }
 
 }  // namespace ns
+

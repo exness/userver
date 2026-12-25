@@ -45,6 +45,7 @@ if(USERVER_CONAN)
     find_package(cryptopp REQUIRED)
     find_package(fmt REQUIRED)
     find_package(cctz REQUIRED)
+    find_package(simdjson 5.4.1 REQUIRED CONFIG)
 
     find_package(RapidJSON REQUIRED)
     target_compile_definitions(rapidjson INTERFACE RAPIDJSON_HAS_STDSTRING)
@@ -52,6 +53,11 @@ else()
     include(SetupCryptoPP)
     include(SetupFmt)
     include(SetupCCTZ)
+    include(SetupSimdjson)
+endif()
+
+if(USERVER_FEATURE_SIMD_BASE64)
+    include(SetupBase64)
 endif()
 
 # Compiler flags for userver code. Flags for all the code including third_party are in
@@ -194,9 +200,13 @@ if(USERVER_CONAN)
 else()
     include(SetupRe2)
 endif()
-target_link_libraries(${PROJECT_NAME} PRIVATE re2::re2)
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE CRYPTOPP_ENABLE_NAMESPACE_WEAK=1)
+if(USERVER_FEATURE_SIMD_BASE64)
+    target_link_libraries(${PROJECT_NAME} PRIVATE aklomp::base64)
+else()
+    target_compile_definitions(${PROJECT_NAME} PRIVATE USERVER_NO_SIMD_BASE64)
+endif()
 
 set(USERVER_LOG_LEVEL_ENUM "trace, info, debug, warning, error")
 set(USERVER_FEATURE_ERASE_LOG_WITH_LEVEL_DEFAULT "")
@@ -233,11 +243,15 @@ endif()
 target_link_libraries(
     ${PROJECT_NAME}
     PUBLIC Threads::Threads userver-internal-sanitize-options userver-internal-compile-options
-    PRIVATE Boost::filesystem Boost::program_options OpenSSL::SSL OpenSSL::Crypto
+    PRIVATE Boost::program_options OpenSSL::SSL OpenSSL::Crypto re2::re2 simdjson::simdjson
 )
-if(TARGET Boost::algorithm)
+if(BOOST_CPM)
     # Boost from CPM
-    target_link_libraries(${PROJECT_NAME} PUBLIC Boost::algorithm Boost::uuid Boost::random Boost::container)
+    target_link_libraries(
+        ${PROJECT_NAME}
+        PUBLIC Boost::uuid Boost::container Boost::smart_ptr
+        PRIVATE Boost::exception
+    )
 endif()
 
 if(USERVER_CONAN)
@@ -280,11 +294,8 @@ target_include_directories(
            $<INSTALL_INTERFACE:include/userver/third_party>
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ ${CMAKE_CURRENT_BINARY_DIR}
 )
+# The vendored RapidJSON revision and local patches are listed in third_party/Readme.md.
 target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${USERVER_THIRD_PARTY_DIRS}/rapidjson/include)
-
-include(GenGdbPrinters)
-gen_gdb_printers(${PROJECT_NAME} "formats/json")
-# gen_gdb_printers(${PROJECT_NAME} "formats/yaml") gen_gdb_printers(${PROJECT_NAME} "utils/fast_pimpl")
 
 _userver_directory_install(
     COMPONENT universal
@@ -325,6 +336,9 @@ if(USERVER_BUILD_TESTS)
         PUBLIC ${PROJECT_NAME}
         PRIVATE Boost::program_options ${PROJECT_NAME}-utest
     )
+    if(NOT USERVER_FEATURE_SIMD_BASE64)
+        target_compile_definitions(${PROJECT_NAME}-unittest PRIVATE USERVER_NO_SIMD_BASE64)
+    endif()
     add_google_tests(${PROJECT_NAME}-unittest)
 
     add_executable(${PROJECT_NAME}-benchmark ${BENCH_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/main.cpp")

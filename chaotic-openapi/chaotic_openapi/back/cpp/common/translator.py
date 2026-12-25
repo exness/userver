@@ -2,7 +2,6 @@ import abc
 import re
 import sys
 import traceback
-import typing
 
 from chaotic import cpp_names
 from chaotic import error as chaotic_error
@@ -38,8 +37,10 @@ class BaseTranslator(abc.ABC):
         *,
         spec,
         include_dirs: list[str] | None,
+        split_validator_includes: bool = False,
         extra_reraise: tuple[type[BaseException], ...] = (),
     ) -> None:
+        self._split_validator_includes = split_validator_includes
         self._spec = spec
         self._include_dirs = include_dirs
         try:
@@ -82,6 +83,7 @@ class BaseTranslator(abc.ABC):
                 namespaces={schema.source_location().filepath: '' for schema in service.schemas.values()},
                 infile_to_name_func=self.map_infile_path_to_cpp_type,
                 include_dirs=self._include_dirs,
+                split_validator_includes=self._split_validator_includes,
             ),
         )
         self._spec.schemas = gen.generate_types(resolved_schemas)
@@ -183,6 +185,7 @@ class BaseTranslator(abc.ABC):
                 middlewares=self._translate_middlewares(op.x_middlewares),
                 client_generate=op.x_client_codegen,
                 handler_generate=op.x_handler_codegen,
+                expected_status_codes=op.expected_status_codes,
                 security=self._translate_security(op.security_requirements, op.path, op.method),
             )
 
@@ -338,6 +341,7 @@ class BaseTranslator(abc.ABC):
                 namespaces={schema.source_location().filepath: ''},
                 infile_to_name_func=self.map_infile_path_to_cpp_type,
                 include_dirs=self._include_dirs,
+                split_validator_includes=self._split_validator_includes,
             ),
         )
         gen_types = gen.generate_types(
@@ -412,7 +416,10 @@ class BaseTranslator(abc.ABC):
             parameter.x_cpp_name or parameter.name,
         )
 
-        if isinstance(parameter.schema, chaotic_types.Array):
+        cpp_type = self._translate_single_schema(parameter.schema)
+        array_type = common_types.array_type(cpp_type)
+
+        if array_type is not None:
             delimiter = {
                 model.Style.matrix: ',',
                 model.Style.label: '.',
@@ -422,15 +429,11 @@ class BaseTranslator(abc.ABC):
                 model.Style.pipeDelimited: '|',
             }[parameter.style]
 
-            cpp_type = self._translate_single_schema(parameter.schema)
-            cpp_type = typing.cast(cpp_types.CppArray, cpp_type)
-
-            raw_item_type = cpp_type.items.cpp_global_name()
-            user_item_type = cpp_type.items.cpp_user_name()
+            raw_item_type = array_type.items.cpp_global_name()
+            user_item_type = array_type.items.cpp_user_name()
 
             parser = f"openapi::ArrayParameter<openapi::In::k{in_str}, k{cpp_name}, '{delimiter}', {raw_item_type}, {user_item_type}>"
         else:
-            cpp_type = self._translate_single_schema(parameter.schema)
             user_type = cpp_type
 
             parser = f'openapi::TrivialParameter<openapi::In::k{in_str}, k{cpp_name}, {cpp_type.cpp_global_name()}, {user_type.cpp_global_name()}>'

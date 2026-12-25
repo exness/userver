@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -50,11 +51,16 @@ public:
 
     void InitiateShutdown();
 
-    void Schedule(boost::intrusive_ptr<impl::TaskContext>&&);
+    void Schedule(boost::intrusive_ptr<impl::TaskContext>&&) noexcept;
+
+    bool IsHandoffScopeEnabled() const noexcept { return config_.enable_handoff_scope; }
 
     void Adopt(impl::TaskContext& context);
 
     impl::CountedCoroutinePtr GetCoroutine();
+
+    // Called once on the worker stack, before entering the coroutine for this task.
+    void PrepareTaskForFirstRun(impl::TaskContext& task) noexcept;
 
     ev::ThreadPool& EventThreadPool();
 
@@ -62,7 +68,7 @@ public:
 
     impl::TaskProcessorPools& GetTaskProcessorPoolsRef() { return *pools_; }
 
-    const std::string& Name() const { return config_.name; }
+    const std::string& Name() const noexcept { return config_.name; }
 
     impl::TaskCounter& GetTaskCounter() noexcept { return task_counter_; }
 
@@ -96,10 +102,6 @@ public:
 
     void HookAfterWakeup(impl::TaskContext& task) noexcept;
 
-    void HookTaskCreate(impl::TaskContext& task) noexcept;
-
-    void HookTaskDestroy(impl::TaskContext& task) noexcept;
-
     void HookTaskStart(impl::TaskContext& task) noexcept;
 
     void HookTaskStop(impl::TaskContext& task) noexcept;
@@ -127,11 +129,27 @@ private:
 
     void ProcessTasks() noexcept;
 
+    [[gnu::always_inline]]
+    inline bool TryPutHandoffTask(boost::intrusive_ptr<impl::TaskContext>& context) noexcept;
+
+    void PushToQueue(boost::intrusive_ptr<impl::TaskContext>&& context) noexcept;
+
+    void CheckShutdown(impl::TaskContext& context) const noexcept;
+
     void CheckWaitTime(impl::TaskContext& context);
+
+    void CheckQueueLength(impl::TaskContext& context) noexcept;
 
     void SetTaskQueueWaitTimeOverloaded(bool new_value) noexcept;
 
-    void HandleOverload(impl::TaskContext& context, TaskProcessorSettingsOverloadAction);
+    [[gnu::cold]] void HandleQueueLengthOverload(
+        impl::TaskContext& context,
+        TaskProcessorSettingsOverloadAction action,
+        std::size_t overload_size,
+        std::size_t max_queue_length
+    ) noexcept;
+
+    void HandleOverload(impl::TaskContext& context, TaskProcessorSettingsOverloadAction) noexcept;
 
     OverloadByLength GetOverloadByLength(std::size_t max_queue_length) noexcept;
 

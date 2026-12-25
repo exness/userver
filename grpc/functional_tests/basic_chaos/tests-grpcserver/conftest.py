@@ -3,6 +3,7 @@ import logging
 
 import pytest
 from pytest_userver import chaos
+import pytest_userver.service
 
 import samples.greeter_pb2_grpc as greeter_pb2_grpc
 
@@ -18,6 +19,7 @@ def _uservice_grpc_server_port(choose_free_port) -> int:
 
 
 @pytest.fixture(scope='session')
+@pytest_userver.service.dependency
 async def _gate_started(uservice_grpc_server_port):
     gate_config = chaos.GateRoute(
         name='grpc tcp proxy',
@@ -41,11 +43,6 @@ async def _gate_ready(service_client, _gate_started):
     _gate_started.start_accepting()
 
     return _gate_started
-
-
-@pytest.fixture
-def extra_client_deps(_gate_started):
-    pass
 
 
 @pytest.fixture(scope='session')

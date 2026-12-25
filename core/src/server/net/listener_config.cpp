@@ -62,7 +62,7 @@ PortConfig Parse(const yaml_config::YamlConfig& value, formats::parse::To<PortCo
     config.address = value["address"].As<std::string>("::");
     config.unix_socket_path = value["unix-socket"].As<std::string>("");
     config.unix_socket_perms = static_cast<
-        boost::filesystem::perms>(ParseOctal(value["unix-socket-permissions"].As<std::string>("600")));
+        std::filesystem::perms>(ParseOctal(value["unix-socket-permissions"].As<std::string>("600")));
     config.listen_socket_fd = value["listen-socket-fd"].As<std::optional<int>>();
 
     SingleSocketSource source;
@@ -114,7 +114,7 @@ ListenerConfig Parse(const yaml_config::YamlConfig& value, formats::parse::To<Li
     config.backlog = value["backlog"].As<int>(config.backlog);
 
     config.ports = value["ports"].As<std::vector<PortConfig>>({});
-    if (value.HasMember("port") || value.HasMember("unix-socket") || value.HasMember("listen-socket-fd")) {
+    if (!value["port"].IsMissing() || !value["unix-socket"].IsMissing() || !value["listen-socket-fd"].IsMissing()) {
         config.ports.emplace_back(value.As<PortConfig>());
     }
     if (config.ports.empty()) {

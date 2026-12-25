@@ -1,5 +1,7 @@
 #include <userver/formats/bson/value_builder.hpp>
 
+#include <utility>
+
 #include <formats/bson/int_utils.hpp>
 #include <formats/bson/value_impl.hpp>
 #include <formats/bson/wrappers.hpp>
@@ -165,15 +167,13 @@ ValueBuilder::ValueBuilder(const Timestamp& value)
 
 ValueBuilder::ValueBuilder(common::TransferTag, ValueBuilder&& value) noexcept : impl_(std::move(value.impl_)) {}
 
-ValueBuilder ValueBuilder::operator[](const std::string& name) { return ValueBuilder(impl_->GetOrInsert(name)); }
+ValueBuilder ValueBuilder::operator[](std::string_view name) { return ValueBuilder(impl_->GetOrInsert(name)); }
 
 ValueBuilder ValueBuilder::operator[](uint32_t index) { return ValueBuilder((*impl_)[index]); }
 
-void ValueBuilder::EmplaceNocheck(std::string_view key, ValueBuilder value) {
-    (*this)[std::string{key.data(), key.size()}] = value;
-}
+void ValueBuilder::EmplaceNocheck(std::string_view key, ValueBuilder value) { (*this)[key] = std::move(value); }
 
-void ValueBuilder::Remove(const std::string& key) { impl_->Remove(key); }
+void ValueBuilder::Remove(std::string_view key) { impl_->Remove(key); }
 
 ValueBuilder::iterator ValueBuilder::begin() { return {*impl_, impl_->Begin()}; }
 
@@ -199,7 +199,7 @@ bool ValueBuilder::IsObject() const noexcept { return impl_->IsDocument(); }
 
 uint32_t ValueBuilder::GetSize() const { return impl_->GetSize(); }
 
-bool ValueBuilder::HasMember(const std::string& name) const { return impl_->HasMember(name); }
+bool ValueBuilder::HasMember(std::string_view name) const { return impl_->HasMember(name); }
 
 std::string ValueBuilder::GetPath() const { return impl_->GetPath(); }
 

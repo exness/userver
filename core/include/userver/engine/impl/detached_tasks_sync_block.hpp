@@ -23,17 +23,17 @@ public:
     ~DetachedTasksSyncBlock();
 
     void Add(TaskContext& context);
-    void Add(Task&& task);
+
+    /// @brief Registers `task` and invalidates it only on success.
+    ///
+    /// If this function throws, `task` remains valid so the caller can cancel and wait.
+    void Add(Task& task);
 
     void RequestCancellation(TaskCancellationReason reason) noexcept;
 
     void WaitAllTasksCompleteDebug() noexcept;
 
     std::int64_t ActiveTasksApprox() const noexcept;
-
-    struct Token;
-
-    static void Dispose(Token& token) noexcept;
 
 private:
     struct Impl;

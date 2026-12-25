@@ -3,7 +3,7 @@
 /// @file userver/dump/operations_file.hpp
 /// @brief File-based dump Reader and Writer implementations
 
-#include <boost/filesystem/operations.hpp>
+#include <filesystem>
 
 #include <userver/fs/blocking/c_file.hpp>
 #include <userver/utils/cpu_relax.hpp>
@@ -20,8 +20,11 @@ namespace dump {
 class FileWriter final : public Writer {
 public:
     /// @brief Creates a new dump file and opens it
+    /// @param path path to the dump file.
+    /// @param perms final permissions to set when finalizing the dump.
+    /// @param scope tracing scope used to record write timings.
     /// @throws `Error` on a filesystem error
-    explicit FileWriter(std::string path, boost::filesystem::perms perms, tracing::ScopeTime& scope);
+    explicit FileWriter(std::string path, std::filesystem::perms perms, tracing::ScopeTime& scope);
 
     void Finish() override;
 
@@ -31,7 +34,7 @@ private:
     fs::blocking::CFile file_;
     std::string final_path_;
     std::string path_;
-    boost::filesystem::perms perms_;
+    std::filesystem::perms perms_;
     utils::StreamingCpuRelax cpu_relax_;
 };
 
@@ -56,14 +59,15 @@ private:
 
 class FileOperationsFactory final : public OperationsFactory {
 public:
-    explicit FileOperationsFactory(boost::filesystem::perms perms);
+    /// @brief Creates a factory that writes dumps with the specified permissions.
+    explicit FileOperationsFactory(std::filesystem::perms perms);
 
     std::unique_ptr<Reader> CreateReader(std::string full_path) override;
 
     std::unique_ptr<Writer> CreateWriter(std::string full_path, tracing::ScopeTime& scope) override;
 
 private:
-    const boost::filesystem::perms perms_;
+    const std::filesystem::perms perms_;
 };
 
 }  // namespace dump

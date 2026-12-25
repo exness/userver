@@ -5,10 +5,15 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
+#include <cstddef>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include <userver/engine/io/exception.hpp>
+#include <userver/engine/io/operations.hpp>
 #include <userver/engine/task/cancel.hpp>
 #include <userver/logging/log.hpp>
 #include <userver/utils/assert.hpp>
@@ -24,18 +29,34 @@ namespace {
 
 constexpr size_t kMaxStackSizeVector = 32;
 
+// MAC_COMPAT: does not support MSG_NOSIGNAL
+constexpr int kSendFlagsCompat =
+#ifdef MSG_NOSIGNAL
+    MSG_NOSIGNAL;
+#else
+    0;
+#endif
+
 // MAC_COMPAT: does not accept flags in type
+constexpr int kSockNonblockFlag =
+#ifdef SOCK_NONBLOCK
+    SOCK_NONBLOCK;
+#else
+    0;
+#endif
+
+constexpr int kSockCloexecFlag =
+#ifdef SOCK_CLOEXEC
+    SOCK_CLOEXEC;
+#else
+    0;
+#endif
+
 impl::FdControlHolder MakeSocket(AddrDomain domain, SocketType type) {
     return impl::FdControl::Adopt(utils::CheckSyscallCustomException<IoSystemError>(
         ::socket(
             static_cast<int>(domain),
-#ifdef SOCK_NONBLOCK
-            SOCK_NONBLOCK |
-#endif
-#ifdef SOCK_CLOEXEC
-                SOCK_CLOEXEC |
-#endif
-                static_cast<int>(type),
+            kSockNonblockFlag | kSockCloexecFlag | static_cast<int>(type),
             /* protocol=*/0
         ),
         "creating socket"
@@ -63,16 +84,7 @@ Sockaddr& MemoizeAddr(
 [[nodiscard]] ssize_t RecvWrapper(int fd, void* buf, size_t len) { return ::recv(fd, buf, len, 0); }
 
 [[nodiscard]] ssize_t SendWrapper(int fd, const void* buf, size_t len) {
-    return ::send(
-        fd,
-        buf,
-        len,
-// MAC_COMPAT: does not support MSG_NOSIGNAL
-#ifdef MSG_NOSIGNAL
-        MSG_NOSIGNAL |
-#endif
-            0
-    );
+    return ::send(fd, buf, len, kSendFlagsCompat);
 }
 
 class RecvFromWrapper {
@@ -101,18 +113,7 @@ public:
     {}
 
     [[nodiscard]] ssize_t operator()(int fd, const void* buf, size_t len) const {
-        return ::sendto(
-            fd,
-            buf,
-            len,
-// MAC_COMPAT: does not support MSG_NOSIGNAL
-#ifdef MSG_NOSIGNAL
-            MSG_NOSIGNAL |
-#endif
-                0,
-            dest_addr_.Data(),
-            dest_addr_.Size()
-        );
+        return ::sendto(fd, buf, len, kSendFlagsCompat, dest_addr_.Data(), dest_addr_.Size());
     }
 
 private:
@@ -242,6 +243,13 @@ bool Socket::WaitWriteable(Deadline deadline) {
     return fd_control_->Write().Wait(deadline);
 }
 
+RecvOperation Socket::StartRecv(std::span<std::byte> buffer) & {
+    if (!IsValid()) {
+        throw IoException("Attempt to StartRecv from closed socket");
+    }
+    return RecvOperation{*this, buffer, RecvOperation::Mode::kWaitReadableFirst};
+}
+
 size_t Socket::RecvSome(void* buf, size_t len, Deadline deadline) {
     if (!IsValid()) {
         throw IoException("Attempt to RecvSome from closed socket");
@@ -270,20 +278,45 @@ std::optional<size_t> Socket::RecvNoblock(void* buf, size_t len) {
     }
     auto& dir = fd_control_->Read();
     dir.ResetReady();
-    const impl::Direction::SingleUserGuard guard(dir);
-    const auto bytes_read = RecvWrapper(fd_control_->Fd(), buf, len);
-    if (bytes_read >= 0) {
-        return {bytes_read};
-    } else if (
-#if EAGAIN != EWOULDBLOCK
-        EWOULDBLOCK == errno
-#else
-        EAGAIN == errno
-#endif
-    )
-        return {};
+    impl::Direction::SingleUserGuard guard(dir);
+    return dir.PerformNoblockIo(guard, &RecvWrapper, buf, len, "RecvNoblock from ", peername_);
+}
 
-    throw IoException("Attempt to RecvNoblock from closed socket");
+std::optional<std::size_t> Socket::RecvNoblock(std::span<const iovec> list) {
+    if (!IsValid()) {
+        throw IoException("Attempt to RecvNoblock from closed socket");
+    }
+    auto& dir = fd_control_->Read();
+    dir.ResetReady();
+    impl::Direction::SingleUserGuard guard(dir);
+    return dir.PerformNoblockIoV(guard, &readv, list.data(), list.size(), "RecvNoblock from ", peername_);
+}
+
+std::optional<std::size_t> Socket::SendNoblock(const void* buf, std::size_t len) {
+    if (!IsValid()) {
+        throw IoException("Attempt to SendNoblock to closed socket");
+    }
+    auto& dir = fd_control_->Write();
+    dir.ResetReady();
+    impl::Direction::SingleUserGuard guard(dir);
+    return dir.PerformNoblockIo(
+        guard,
+        &SendWrapper,
+        const_cast<void*>(buf),  // NOLINT(cppcoreguidelines-pro-type-const-cast)
+        len,
+        "SendNoblock to ",
+        peername_
+    );
+}
+
+std::optional<std::size_t> Socket::SendNoblock(std::span<const iovec> list) {
+    if (!IsValid()) {
+        throw IoException("Attempt to SendNoblock to closed socket");
+    }
+    auto& dir = fd_control_->Write();
+    dir.ResetReady();
+    impl::Direction::SingleUserGuard guard(dir);
+    return dir.PerformNoblockIoV(guard, &writev, list.data(), list.size(), "SendNoblock to ", peername_);
 }
 
 size_t Socket::SendAll(std::span<const IoData> list, Deadline deadline) {

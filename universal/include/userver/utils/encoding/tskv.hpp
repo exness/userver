@@ -187,7 +187,9 @@ struct EncoderStd final {
         noexcept {
         char buffer[kBlockSize]{};
         std::memcpy(&buffer, &block, sizeof(block));
-        for (const char c : std::string_view(buffer + offset, count)) {
+        for (const unsigned char c : std::string_view(buffer + offset, count)) {
+            // c must be unsigned so bytes 0x80..0xff stay above '\r'
+            // and do not trigger unnecessary per-byte encoding.
             if (c <= '\r' || c == '\\') {
                 return true;
             }
@@ -219,11 +221,14 @@ struct EncoderSse2 {
 
     USERVER_IMPL_FORCE_INLINE static bool MayNeedValueEscaping(Block block, std::size_t offset, std::size_t count)
         noexcept {
-        // 'char c' may need TSKV value escaping iff c <= '\r' || c == '\\'
+        // Unsigned c <= '\r' <=> max(c, '\r') == '\r', as in RapidJSON's ScanWriteUnescapedString:
+        // https://github.com/Tencent/rapidjson/blob/24b5e7a8b27f42fa16b96fc70aade9106cf7102f/include/rapidjson/writer.h#L620
         // 16 lower bits of the mask contain may-need-escaping flag per block's char
-        const auto may_need_escaping_mask = _mm_movemask_epi8(
-            _mm_or_si128(_mm_cmpgt_epi8(_mm_set1_epi8('\r' + 1), block), _mm_cmpeq_epi8(block, _mm_set1_epi8('\\')))
-        );
+        const auto max_control_char = _mm_set1_epi8('\r');
+        const auto may_need_escaping_mask = _mm_movemask_epi8(_mm_or_si128(
+            _mm_cmpeq_epi8(_mm_max_epu8(block, max_control_char), max_control_char),
+            _mm_cmpeq_epi8(block, _mm_set1_epi8('\\'))
+        ));
         return static_cast<
                    std::uint32_t>(static_cast<std::uint32_t>(may_need_escaping_mask) >> offset << (32 - count)) != 0;
     }
@@ -263,10 +268,12 @@ struct EncoderAvx2 final {
 
     USERVER_IMPL_FORCE_INLINE static bool MayNeedValueEscaping(Block block, std::size_t offset, std::size_t count)
         noexcept {
-        // 'char c' may need TSKV value escaping iff c <= '\r' || c == '\\'
+        // Unsigned c <= '\r' <=> max(c, '\r') == '\r', as in RapidJSON's ScanWriteUnescapedString:
+        // https://github.com/Tencent/rapidjson/blob/24b5e7a8b27f42fa16b96fc70aade9106cf7102f/include/rapidjson/writer.h#L620
         // 32 lower bits of the mask contain may-need-escaping flag per block's char
+        const auto max_control_char = _mm256_set1_epi8('\r');
         const auto may_need_escaping_mask = _mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_cmpgt_epi8(_mm256_set1_epi8('\r' + 1), block),
+            _mm256_cmpeq_epi8(_mm256_max_epu8(block, max_control_char), max_control_char),
             _mm256_cmpeq_epi8(block, _mm256_set1_epi8('\\'))
         ));
         return static_cast<
@@ -346,8 +353,9 @@ template <typename Encoder>
 }
 
 // BufferPtr must be passed around by value to avoid aliasing issues.
+// Alignment reduces layout-sensitive loop-branch mispredictions.
 template <typename Encoder>
-[[nodiscard]] __attribute__((noinline)) BufferPtr<Encoder> EncodeValue(
+[[nodiscard]] __attribute__((noinline, aligned(64))) BufferPtr<Encoder> EncodeValue(
     BufferPtr<Encoder> destination,
     std::string_view str
 ) {
@@ -396,12 +404,19 @@ inline std::size_t MaxEncodedSize(std::size_t source_size) noexcept { return sou
 template <typename Encoder, typename Container>
 void EncodeFullyBuffered(Container& container, std::string_view str, EncodeTskvMode mode) {
     const auto old_size = container.size();
-    container.resize(old_size + impl::tskv::MaxEncodedSize(str.size()) + impl::tskv::PaddingSize<Encoder>());
-    BufferPtr<Encoder> buffer_ptr{container.data() + old_size};
-
-    buffer_ptr = impl::tskv::DoEncode(buffer_ptr, str, mode);
-
-    container.resize(buffer_ptr.current - container.data());
+    const auto max_size = old_size + impl::tskv::MaxEncodedSize(str.size()) + impl::tskv::PaddingSize<Encoder>();
+    const auto encode = [&](char* data, std::size_t) {
+        BufferPtr<Encoder> buffer_ptr{data + old_size};
+        buffer_ptr = impl::tskv::DoEncode(buffer_ptr, str, mode);
+        return static_cast<std::size_t>(buffer_ptr.current - data);
+    };
+    if constexpr (requires { container.resize_and_overwrite(max_size, encode); }) {
+        container.resize_and_overwrite(max_size, encode);
+    } else {
+        // Preserve the resize-only contract of the generic container API.
+        container.resize(max_size);
+        container.resize(encode(container.data(), max_size));
+    }
 }
 
 }  // namespace impl::tskv
@@ -412,7 +427,8 @@ void EncodeTskv(Container& container, std::string_view str, EncodeTskvMode mode)
 }
 
 /// @cond
-inline bool ShouldKeyBeEscaped(std::string_view key) noexcept {
+USERVER_IMPL_FORCE_INLINE bool ShouldKeyBeEscaped(std::string_view key, EncodeTskvMode mode) noexcept {
+    UASSERT(mode == EncodeTskvMode::kKey || mode == EncodeTskvMode::kKeyReplacePeriod);
     for (const char ch : key) {
         switch (ch) {
             case '\t':
@@ -420,9 +436,13 @@ inline bool ShouldKeyBeEscaped(std::string_view key) noexcept {
             case '\n':
             case '\0':
             case '\\':
-            case '.':
             case '=':
                 return true;
+            case '.':
+                if (mode == EncodeTskvMode::kKeyReplacePeriod) {
+                    return true;
+                }
+                break;
             default:
                 if ('A' <= ch && ch <= 'Z') {
                     return true;
@@ -431,6 +451,10 @@ inline bool ShouldKeyBeEscaped(std::string_view key) noexcept {
         }
     }
     return false;
+}
+
+inline bool ShouldKeyBeEscaped(std::string_view key) noexcept {
+    return ShouldKeyBeEscaped(key, EncodeTskvMode::kKeyReplacePeriod);
 }
 
 inline bool ShouldValueBeEscaped(std::string_view key) noexcept {

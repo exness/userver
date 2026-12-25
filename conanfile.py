@@ -122,7 +122,8 @@ class UserverConan(ConanFile):
             aws_options.sqs = True
 
     def requirements(self):
-        self.requires('boost/[>=1.83 <1.88]', transitive_headers=True)
+        self.requires('base64/[>=0.5.2 <0.6]')
+        self.requires('boost/[>=1.83 <1.88 || >=1.92]', transitive_headers=True)
         self.requires('c-ares/[^1.33]')
         self.requires('cctz/[^2.4]', transitive_headers=True)
 
@@ -138,9 +139,10 @@ class UserverConan(ConanFile):
             self.requires('liburing/[^2.4]')
         self.requires('openssl/[>=1.1 <4]')
         self.requires('rapidjson/[>=cci.20230929 <cci.20230930]', transitive_headers=True)
+        self.requires('simdjson/5.4.1')
         self.requires('yaml-cpp/[>=0.8.0 <=0.9.0]')
         self.requires('zlib/[^1.3]')
-        self.requires('zstd/[^1.5]')
+        self.requires('zstd/[~1.5]')
         self.requires('icu/[>=74.1 <77]', force=True)
         self.requires('re2/[>=20251105]')
 

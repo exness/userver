@@ -15,10 +15,10 @@ properties:
                 description: thread count to serve sentinel requests
     groups:
         type: array
-        description: array of redis clusters to work with excluding subscribers
+        description: array of redis clusters to work with
         items:
             type: object
-            description: redis cluster to work with excluding subscribers
+            description: redis cluster to work with
             additionalProperties: false
             properties:
                 config_name:
@@ -39,8 +39,120 @@ properties:
                       - RedisStandalone
                 allow_reads_from_master:
                     type: boolean
-                    description: allows read requests from master instance
+                    description: |
+                        Allows read requests and subscriptions to use master instances.
+                        Redis Cluster load-based subscription balancing includes masters regardless of this setting.
                     default: false
+                subscription_balancing: &subscription_balancing
+                    type: object
+                    description: Monitor Redis node load in all topologies and balance subscriptions by load in Redis Cluster
+                    additionalProperties: false
+                    properties:
+                        strategy:
+                            type: string
+                            description: Load metric to sample and, in Redis Cluster, use for subscription migration
+                            default: none
+                            enum:
+                              - none
+                              - by_cpu_load
+                              - by_net_load
+                        metrics_level:
+                            type: string
+                            description: >-
+                                In Redis Cluster, basic exports the completed migration counter and full adds load, poll and migration
+                                diagnostics.
+                                In other topologies, full exports load and poll diagnostics only and basic exports none.
+                                Off disables metric export. Sampling continues at every level.
+                            default: basic
+                            enum:
+                              - 'off'
+                              - basic
+                              - full
+                        load_poll_interval:
+                            type: string
+                            description: Positive interval between INFO requests
+                            default: 5s
+                        rebalance_interval:
+                            type: string
+                            description: >-
+                                Minimum interval between load balancing cycles and minimum time a subscription stays
+                                on its node before a load-based move. Defaults to the greater of 30s and load_poll_interval.
+                                After a slot moves, the client starts recovery as soon as Redis sends an automatic
+                                sunsubscribe notification. If the subscription stays active on the previous shard,
+                                the client waits for the cluster topology to remain unchanged for this interval
+                                before moving the subscription itself.
+                                Master-only subscriptions are checked every 30 seconds with either load strategy.
+                            default: 30s
+                        load_max_age:
+                            type: string
+                            description: Maximum sample age; at least twice load_poll_interval
+                            default: 15s
+                        min_load:
+                            type: number
+                            description: |
+                                Skip load migrations when the maximum smoothed node load in the pool is below this threshold.
+                                KiB/s of outgoing traffic for by_net_load, percent of one CPU core for by_cpu_load.
+                                Zero preserves balancing at any load. Recovery after node failure is unaffected.
+                            default: 0
+                            minimum: 0
+                        deviation_threshold_percent:
+                            type: number
+                            description: |
+                                Start a balancing session when the maximum absolute deviation from the pool average
+                                reaches this percent and exceeds the target. Must be finite and at least the target.
+                                With a few high-traffic subscriptions, choose a threshold above the deviation observed
+                                at the best attainable placement to avoid repeatedly starting sessions.
+                            default: 10
+                            minimum: 0
+                        release_timeout:
+                            type: string
+                            description: Maximum balancing session duration; positive, not extended by moves or missing samples
+                            default: 20m
+                        target_load_deviation_percent:
+                            type: number
+                            description: |
+                                Target deviation from the pool average, in percent; must be finite and strictly between 0 and 100.
+                                Receivers must be below (1 - deviation / 100) times the average,
+                                sources must exceed (1 + deviation / 100) times the average.
+                            default: 2
+                            minimum: 0
+                            maximum: 100
+                        migration_probability:
+                            type: number
+                            description: Maximum migration probability; exponentially reduced near the upper load threshold
+                            default: 0.5
+                            minimum: 0
+                            maximum: 1
+                        max_migrations_per_cycle:
+                            type: integer
+                            description: >-
+                                Maximum number of load-based moves across all pools per cycle. Recovery after node loss
+                                proceeds independently of this budget. The budget scales exponentially with the largest
+                                excess load among sources with a subscription past its cooldown and an eligible receiver.
+                            default: 300
+                            minimum: 1
+                            maximum: 2147483647
+                        migration_limit_half_excess_percent:
+                            type: number
+                            description: Excess above the upper load boundary, in percentage points of the pool average, giving
+                                half the shared budget range; must be positive
+                            default: 150
+                            minimum: 0
+                        migration_probability_half_excess_percent:
+                            type: number
+                            description: Source excess above the upper load boundary, in percentage points of the pool average,
+                                giving half the maximum probability; must be positive
+                            default: 150
+                            minimum: 0
+                enable_subscriptions:
+                    type: boolean
+                    description: |
+                        Enable subscriptions for this group using separate subscription connections.
+                    default: false
+                per_channel_statistics:
+                    type: boolean
+                    description: enables statistics for each redis pub/sub channel
+                    default: true
                 topology_update_method:
                     type: string
                     description: |
@@ -64,10 +176,17 @@ properties:
                     type: integer
                     description: |
                         The maximum allowed time in seconds for a database host to be disconnected before it is considered unhealthy.
-                        It depends on the `cluster-node-timeout` setting in the Redis/Valkey config and should be greater than 2x that value plus some additional time.
+                        Supported for Redis Cluster and Sentinel connections.
+                        For Redis Cluster, it should be greater than 2x `cluster-node-timeout` plus some additional time.
                     minimum: 0
                     maximum: 1000
                     default: 35
+                refresh_topology_on_primary_unavailable:
+                    type: boolean
+                    description: |
+                        In Sentinel mode, request a rate-limited topology refresh when a primary-targeted command
+                        gets READONLY or cannot be sent to the primary.
+                    default: false
                 max_failed_shards:
                     type: object
                     description: |
@@ -96,7 +215,12 @@ properties:
           - instance
     subscribe_groups:
         type: array
-        description: array of redis clusters to work with in subscribe mode
+        description: |
+            Array of redis clusters to work with in subscribe mode.
+            An entry shares topology with a groups entry having the same db and config_name
+            when sharding_strategy, topology_update_method and max_disconnect_time match.
+            For Redis Cluster both entries must also agree on whether required is no_wait.
+            Subscription settings and health checks are taken from this entry.
         items:
             type: object
             description: redis cluster to work with in subscribe mode
@@ -118,7 +242,9 @@ properties:
                       - RedisStandalone
                 allow_reads_from_master:
                     type: boolean
-                    description: allows subscriptions to master instance to distribute load
+                    description: |
+                        Allows subscriptions to use master instances to distribute load.
+                        Redis Cluster load-based subscription balancing includes masters regardless of this setting.
                     default: false
                 topology_update_method:
                     type: string
@@ -130,6 +256,7 @@ properties:
                     enum:
                       - cluster_slots
                       - cluster_shards
+                subscription_balancing: *subscription_balancing
                 per_channel_statistics:
                     type: boolean
                     description: enables statistics for each redis pub/sub channel

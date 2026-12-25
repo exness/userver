@@ -183,8 +183,9 @@ public:
     /// This (mostly) does not affect logs written within the span,
     /// unlike @ref tracing::Span::SetLocalLogLevel.
     ///
-    /// If `Span`'s log level is less than the global logger's log level, then the span is
-    /// not written out. In that case:
+    /// If `Span`'s log level is less than the global span log level, then the span is not
+    /// written out. By default, the global span log level is inherited from the default
+    /// logger. In that case:
     /// * nested logs are still written to the logging system;
     /// * they inherit `trace_id`, `link` and `span_id` of the nearest *written* `Span` object;
     /// * tags are still inherited from the *nearest* `Span` even if it is hidden;
@@ -198,8 +199,8 @@ public:
 
     /// @brief Sets the log level for the scope of this `Span` and nested scopes recursively.
     ///
-    /// Overrides the global log level in both directions: can raise the threshold
-    /// (suppress logs) or lower it (enable debug logs even if the global level is higher).
+    /// Overrides the global log level for nested logs and the global span log level for
+    /// the span itself in both directions: can raise or lower either threshold.
     ///
     /// For example, if the global log level is `info`, and the current `Span` has
     /// local log level `debug`, then all `LOG_DEBUG`s within the current scope will be written.
@@ -212,6 +213,22 @@ public:
 
     /// See @ref tracing::Span::SetLocalLogLevel.
     std::optional<logging::Level> GetLocalLogLevel() const noexcept;
+
+    /// @brief Forces the current span itself to be written into the tracing system.
+    ///
+    /// The span is written even if its @ref tracing::Span::SetLogLevel "log level",
+    /// @ref tracing::Span::SetLocalLogLevel "local log level", the global span log level, or the default logger level
+    /// would suppress it. A span with logging::Level::kNone is written with logging::Level::kInfo.
+    /// Trace sampling and @ref USERVER_NO_LOG_SPANS still apply.
+    ///
+    /// When logging is enabled for this span, child spans and logs created after the call refer to its ID,
+    /// see @ref tracing::Span::GetSpanIdForChildLogs. Set it right after creating the span.
+    ///
+    /// Not inherited by child spans.
+    void SetSpanForcedWriting(bool span_writing_forced) noexcept;
+
+    /// See @ref tracing::Span::SetSpanForcedWriting.
+    bool IsSpanForcedWriting() const noexcept;
 
     /// Set link - a request ID within a service. Can be called only once.
     ///
@@ -251,11 +268,16 @@ public:
     /// If the current span and all parent spans will not be logged, returns `std::nullopt`.
     std::optional<std::string_view> GetSpanIdForChildLogs() const noexcept;
 
+    /// Span ID to pass in tracing headers of outgoing requests and responses.
+    /// Same as GetSpanIdForChildLogs() if it has a value, otherwise the ID of the current span.
+    /// Tracing context is propagated even if no span in the chain will be logged.
+    std::string_view GetSpanIdForPropagation() const noexcept;
+
     /// Get name the Span was created with
     std::string_view GetName() const noexcept;
 
-    /// @returns true if this span would be logged with the current local and
-    /// global log levels to the default logger.
+    /// @returns true if this span is sampled and the current log levels allow
+    /// it to be written to the default logger.
     bool ShouldLogDefault() const noexcept;
 
     /// @returns true if this span is sampled. Defaults to true for root spans

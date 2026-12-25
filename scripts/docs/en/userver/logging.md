@@ -86,6 +86,7 @@ Use `ERROR` for critical errors:
 
 Use `CRITICAL` optionally for service-scale critical errors.
 
+@anchor logging_level
 ### Filter to the log level
 
 Not all logs get into the log file, but only those that are not lower than the logger's log level. The logger log level
@@ -138,8 +139,55 @@ The key is the handler path as written in the static config, with path parameter
 (`/v1/orders/{order_id}`, not `/v1/orders/42`); query parameters are not included. A path that matches no handler
 of the service is reported at config update via a warning in the logs and the `invalid_request_path` alert.
 
-A dynamic value of `0` disables logging of the corresponding body. Handlers not listed in the config continue using
-their static limits.
+A dynamic value of `0` omits the corresponding body contents; a truncation marker remains for nonempty bodies.
+Handlers not listed in the config continue using their static limits.
+
+### Masking JSON request and response bodies
+
+Set `json_request_body_masking` and `json_response_body_masking` in the handler static config
+or @ref USERVER_HTTP_SERVER_LOGS. Each policy accepts:
+
+- `paths` (required): fields to select, for example `[["user", "phone"]]`.
+- `list_mode`: `blacklist` (the default) masks selected subtrees;
+  `whitelist` preserves them and masks everything else.
+- `stub`: replacement string, defaulting to `...` when absent from both configs.
+  A dynamic stub overrides the static stub, including an empty string.
+
+Static and dynamic policies apply independently. A field stays visible only if both policies allow it.
+The whitelist runs first for mixed modes. For matching modes, the static policy runs first.
+With the default stub, masked scalars become `"..."`, objects `"{...}"`, and arrays `"[...]"`.
+Custom stubs use the same wrapping and JSON escaping.
+
+Generated handlers apply these policies automatically, except for binary-only body formats.
+An explicit policy also applies to untyped and framework error responses.
+Custom logging hooks run first and should return complete JSON; masking cannot restore values they removed.
+For handwritten handlers, call @ref server::handlers::MaskJsonRequestBodyForLogging or
+@ref server::handlers::MaskJsonResponseBodyForLogging with the request's initial dynamic-config snapshot
+and the handler config.
+
+Masking stops at the log limit and preserves a UTF-8-safe prefix, which may be incomplete JSON.
+It appends `...(truncated, total N bytes)` on truncation or `...(JSON parsing error, total N bytes)` on a parse error;
+`N` is the input size after custom hooks. The prefix and suffix together fit the limit.
+Very small limits shorten the suffix. With masking enabled, a direct call at zero returns an empty string;
+standard HTTP logging skips the hook and keeps a truncation marker for nonempty bodies.
+The prefix can include values the rules allow. For example, a blacklist of object fields leaves a root number visible
+even if parsing fails on trailing data.
+Unexpected failures produce `<error masking JSON body>`.
+
+Set @ref server::handlers::JsonBodyLoggingOptions::handler_name_override to select masking settings by a custom name
+instead of the handler path. Unknown names use static settings. Only slash-prefixed names are validated against
+registered handler paths. The override affects masking; unmasked bodies still use the handler path's log limit.
+
+#### Standalone JSON masking
+
+Use @ref formats::json::MaskJson with reusable @ref formats::json::MaskingRules.
+Set the list mode through @ref formats::json::MaskingOptions::mode instead of passing a positional enum.
+
+When migrating, replace `result.limit_reached` with `result.status == formats::json::MaskingStatus::kLimitReached`.
+Parse errors, including invalid UTF-8 and excessive nesting, now return
+@ref formats::json::MaskingStatus::kParseError instead of throwing @ref formats::json::ParseException.
+The result retains the processed prefix without a suffix. Check for @ref formats::json::MaskingStatus::kSuccess
+if complete JSON is required; otherwise handle the partial output explicitly.
 
 ### Limiting the log frequency
 
@@ -471,6 +519,40 @@ X-YaSpanId
 X-YaTraceId
 ```
 
+### Span log level and forced writing
+
+Each span has a log level, which defaults to `INFO`. Use @ref tracing::Span::SetLogLevel to change it.
+By default, userver writes span completion records at or above the @ref logging_level "default logger's level".
+
+Set `span-log-level` in components::Logging to use a separate minimum level for span completion records.
+This option applies before components derived from components::ComponentBase are constructed, including when
+`loggers` is empty.
+
+```yaml
+components_manager:
+    components:
+        logging:
+            span-log-level: info
+```
+
+Use @ref tracing::Span::SetSpanForcedWriting to write a particular span regardless of log level filters.
+Trace sampling and @ref USERVER_NO_LOG_SPANS still apply. If the span is written, subsequent logs and child spans
+refer to its `span_id`.
+
+For HTTP request spans, enable the tracing middleware and set `always-log-request-span: true` in the handler's
+static config.
+
+For gRPC call spans, set `always-log-call-spans: true` on the @ref ugrpc::server::ServiceComponentBase component
+or set the default for all services of a @ref ugrpc::server::ServerComponent component:
+
+```yaml
+components_manager:
+    components:
+        grpc-server:
+            service-defaults:
+                always-log-call-spans: true
+```
+
 ### Selectively disabling Span logging
 
 Using the server dynamic config @ref USERVER_NO_LOG_SPANS, you can set names and prefixes of Span names that do not need
@@ -479,6 +561,11 @@ span via the methods of the `Add*Tag*()` are not put into the logs.
 
 @note In order for `USERVER_NO_LOG_SPANS` to work, you should `Append` @ref components::LoggingConfigurator
 component or use @ref components::CommonComponentList.
+
+A span that is not logged (because of `USERVER_NO_LOG_SPANS`, `span-log-level` or its own log level) does not break
+the trace. Logs written inside it still get `trace_id` and `link`. Their `span_id` is the ID of the nearest logged
+span in the chain, or it is omitted if no such span exists. Outgoing requests and responses always carry the tracing
+headers. Their span ID is the ID of the nearest logged span, or the ID of the current span if no span is logged.
 
 For example, this is how you can disable logging of all Span for MongoDB (that is, all Span with `stopwatch_name`
 starting with `mongo`) and `Span` with `stopwatch_name=test`:

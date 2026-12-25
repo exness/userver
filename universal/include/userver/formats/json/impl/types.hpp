@@ -39,6 +39,8 @@ public:
     template <typename... Args>
     static VersionedValuePtr Create(Args&&... args);
 
+    static const VersionedValuePtr& SharedNull();
+
     VersionedValuePtr(const VersionedValuePtr&) = default;
     VersionedValuePtr(VersionedValuePtr&&) = default;
     VersionedValuePtr& operator=(const VersionedValuePtr&) = default;
@@ -46,8 +48,9 @@ public:
 
     ~VersionedValuePtr();
 
-    explicit operator bool() const;
+    explicit operator bool() const noexcept { return !!data_; }
     bool IsUnique() const;
+    bool IsSharedNull() const;
 
     const impl::Value* Get() const;
     impl::Value* Get();

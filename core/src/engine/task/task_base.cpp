@@ -1,15 +1,15 @@
 #include <userver/engine/task/task_base.hpp>
 
-#include <future>
+#include <atomic>
+#include <cstdint>
+#include <utility>
 
-#include <engine/impl/generic_wait_list.hpp>
-#include <engine/impl/non_cancellable_awaiter.hpp>
 #include <engine/task/task_base_impl.hpp>
 #include <engine/task/task_context.hpp>
 #include <engine/task/task_processor.hpp>
 #include <engine/task/task_processor_pools.hpp>
 #include <userver/engine/async.hpp>
-#include <userver/engine/impl/epoch.hpp>
+#include <userver/engine/impl/awaiter.hpp>
 #include <userver/engine/impl/task_context_holder.hpp>
 #include <userver/engine/task/cancel.hpp>
 #include <userver/utils/assert.hpp>
@@ -17,6 +17,32 @@
 USERVER_NAMESPACE_BEGIN
 
 namespace engine {
+
+namespace {
+
+using BlockingWaitState = impl::TaskContext::BlockingWaitState;
+
+class BlockingWaitAwaiter final : public impl::PolymorphicAwaiter {
+public:
+    explicit BlockingWaitAwaiter(std::atomic<BlockingWaitState>& state) noexcept : state_(state) {}
+
+    void NotifyAndDispose(std::uintptr_t context) noexcept override {
+        UASSERT(context == 0);
+        // The store lets the registering thread destroy this awaiter. The atomic belongs to the task.
+        auto& state = state_;
+        state.store(BlockingWaitState::kNotified, std::memory_order_release);
+        state.notify_all();
+    }
+
+    void DisposeWithoutNotification() noexcept override {
+        utils::AbortWithStacktrace("BlockingWaitAwaiter should never be removed without notification");
+    }
+
+private:
+    std::atomic<BlockingWaitState>& state_;
+};
+
+}  // namespace
 
 static_assert(
     !std::is_destructible_v<TaskBase>,
@@ -29,11 +55,7 @@ static_assert(!std::is_polymorphic_v<TaskBase>, "Slicing is used by derived type
 TaskBase::TaskBase(impl::TaskContextHolder&& context)
     : pimpl_(Impl{std::move(context).Extract()})
 {
-    impl::TaskContext::Wakeup(
-        boost::intrusive_ptr<impl::TaskContext>{pimpl_->context},
-        impl::TaskContext::WakeupSource::kBootstrap,
-        impl::Epoch{0}
-    );
+    pimpl_->context->Start();
 }
 
 bool TaskBase::IsValid() const { return !!pimpl_->context; }
@@ -82,23 +104,22 @@ void TaskBase::SyncCancel() noexcept { Terminate(TaskCancellationReason::kUserRe
 
 TaskCancellationReason TaskBase::CancellationReason() const { return GetContext().CancellationReason(); }
 
-void TaskBase::BlockingWait() const {
-    UASSERT(pimpl_->context);
+void TaskBase::BlockingWait() const noexcept {
     UASSERT(!current_task::IsTaskProcessorThread());
 
-    auto& context = *pimpl_->context;
-    if (context.IsFinished()) {
-        return;
+    auto& context = GetContext();
+    auto& state = context.GetBlockingWaitState();
+    // All blocking callers share one notification. Only the first caller links its stack awaiter.
+    BlockingWaitAwaiter awaiter{state};
+    auto expected = BlockingWaitState::kIdle;
+    if (state.compare_exchange_strong(expected, BlockingWaitState::kWaiting, std::memory_order_relaxed)) {
+        impl::AwaiterPtr ptr{&awaiter};
+        context.TryAppendAwaiter(ptr, 0);
+        if (ptr) {
+            impl::NotifyAndDispose(std::move(ptr), 0);
+        }
     }
-
-    std::promise<void> promise;
-    auto future = promise.get_future();
-
-    impl::AppendNonCancellableAwaiter(context, [promise = std::move(promise)]() mutable noexcept {
-        promise.set_value();
-    });
-
-    future.get();
+    state.wait(BlockingWaitState::kWaiting, std::memory_order_acquire);
     UASSERT(context.IsFinished());
 }
 

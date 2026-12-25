@@ -8,6 +8,7 @@
 #include <variant>
 #include <vector>
 
+#include <userver/formats/json/masking.hpp>
 #include <userver/server/handlers/auth/handler_auth_config.hpp>
 #include <userver/server/handlers/fallback_handlers.hpp>
 #include <userver/server/http/http_status.hpp>
@@ -52,6 +53,15 @@ struct HandlerConfig {
     bool deadline_propagation_prefer_timestamp{false};
     bool enable_write_statistics{true};
     http::HttpStatus deadline_expired_status_code{498};
+
+    /// Force logging of this handler's request spans.
+    bool always_log_request_span{false};
+
+    /// Static request JSON masking policy, combined with dynamic rules by the logging helpers.
+    std::optional<formats::json::MaskingRules> json_request_body_masking;
+
+    /// Static response JSON masking policy, combined with dynamic rules by the logging helpers.
+    std::optional<formats::json::MaskingRules> json_response_body_masking;
 
     const std::string& GetLowCardinalityRequestPath() const;
 };

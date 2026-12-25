@@ -49,7 +49,8 @@ We do our best to implement feature requests and review the pull requests.
 However, we prioritize our in-house feature requests and, alas, our resources
 are limited.
 
-Please, see @ref CONTRIBUTING.md before making a PR or posting code!
+Read @ref CONTRIBUTING.md before posting code. Use the `code-review` skill linked
+there before submitting a pull request.
 
 To report an issue or provide a pull request use the github interface
 https://github.com/userver-framework/.
@@ -63,10 +64,8 @@ issue from a queue and avoid contention on features.
 Bugfixes and new features are not ported to older releases. To get the
 functionality you have to update to a new release with a fix.
 
-
 ----------
 
 @htmlonly <div class="bottom-nav"> @endhtmlonly
 ⇦ @ref scripts/docs/en/userver/deploy_env.md | @ref scripts/docs/en/userver/roadmap_and_changelog.md ⇨
 @htmlonly </div> @endhtmlonly
-

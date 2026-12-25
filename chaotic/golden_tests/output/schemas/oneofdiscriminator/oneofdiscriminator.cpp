@@ -1,5 +1,8 @@
 #include "oneofdiscriminator.hpp"
 
+#include <string_view>
+#include <unordered_set>
+
 #include <userver/chaotic/type_bundle_cpp.hpp>
 
 #include "oneofdiscriminator_parsers.ipp"
@@ -7,6 +10,16 @@
 #include "oneofdiscriminator_sax_parsers.hpp"
 
 namespace ns {
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<A>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    return true;
+}
 
 A FromJsonString(
     std::string_view json,
@@ -69,16 +82,10 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = value.extra;
     if (value.type) {
-        vb["type"] =
-            USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-                *value.type
-            };
+        vb["type"] = *value.type;
     }
     if (value.a_prop) {
-        vb["a_prop"] =
-            USERVER_NAMESPACE::chaotic::Primitive<int>{
-                *value.a_prop
-            };
+        vb["a_prop"] = *value.a_prop;
     }
 
     return vb.ExtractValue();
@@ -95,22 +102,38 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
+            std::unordered_set<std::string_view> emitted_fields;
     if (value.type && hide_field_name != "type") {
+            emitted_fields.insert("type");
         sw.Key("type");
         WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string>{
             *value.type
         }, sw);
     }
     if (value.a_prop && hide_field_name != "a_prop") {
+            emitted_fields.insert("a_prop");
         sw.Key("a_prop");
         WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<int>{
             *value.a_prop
         }, sw);
     }
     for (const auto& [field_key, field_value]: USERVER_NAMESPACE::formats::common::Items(value.extra)) {
+        if (emitted_fields.contains(field_key)) {
+            continue;
+        }
         sw.Key(field_key);
         WriteToStream(field_value, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<B>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    return true;
 }
 
 B FromJsonString(
@@ -174,16 +197,10 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = value.extra;
     if (value.type) {
-        vb["type"] =
-            USERVER_NAMESPACE::chaotic::Primitive<std::string>{
-                *value.type
-            };
+        vb["type"] = *value.type;
     }
     if (value.b_prop) {
-        vb["b_prop"] =
-            USERVER_NAMESPACE::chaotic::Primitive<int>{
-                *value.b_prop
-            };
+        vb["b_prop"] = *value.b_prop;
     }
 
     return vb.ExtractValue();
@@ -200,22 +217,43 @@ void WriteToStream(
         guard.emplace(sw);
     }
 
+            std::unordered_set<std::string_view> emitted_fields;
     if (value.type && hide_field_name != "type") {
+            emitted_fields.insert("type");
         sw.Key("type");
         WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<std::string>{
             *value.type
         }, sw);
     }
     if (value.b_prop && hide_field_name != "b_prop") {
+            emitted_fields.insert("b_prop");
         sw.Key("b_prop");
         WriteToStream(USERVER_NAMESPACE::chaotic::Primitive<int>{
             *value.b_prop
         }, sw);
     }
     for (const auto& [field_key, field_value]: USERVER_NAMESPACE::formats::common::Items(value.extra)) {
+        if (emitted_fields.contains(field_key)) {
+            continue;
+        }
         sw.Key(field_key);
         WriteToStream(field_value, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<C>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__C_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 C FromJsonString(
@@ -277,10 +315,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.version) {
-        vb["version"] =
-            USERVER_NAMESPACE::chaotic::Primitive<int>{
-                *value.version
-            };
+        vb.EmplaceNocheck("version", *value.version);
     }
 
     return vb.ExtractValue();
@@ -303,6 +338,21 @@ void WriteToStream(
             *value.version
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<D>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__D_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 D FromJsonString(
@@ -364,10 +414,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.version) {
-        vb["version"] =
-            USERVER_NAMESPACE::chaotic::Primitive<int>{
-                *value.version
-            };
+        vb.EmplaceNocheck("version", *value.version);
     }
 
     return vb.ExtractValue();
@@ -390,6 +437,21 @@ void WriteToStream(
             *value.version
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<IntegerOneOfDiscriminator>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__IntegerOneOfDiscriminator_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 IntegerOneOfDiscriminator FromJsonString(
@@ -439,10 +501,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.foo) {
-        vb["foo"] =
-            USERVER_NAMESPACE::chaotic::OneOfWithDiscriminator<&::ns::IntegerOneOfDiscriminator::kFoo_Settings, USERVER_NAMESPACE::chaotic::Primitive<::ns::C>, USERVER_NAMESPACE::chaotic::Primitive<::ns::D>>{
-                *value.foo
-            };
+        vb["foo"] = USERVER_NAMESPACE::chaotic::OneOfWithDiscriminator<&::ns::IntegerOneOfDiscriminator::kFoo_Settings, USERVER_NAMESPACE::chaotic::Primitive<::ns::C>, USERVER_NAMESPACE::chaotic::Primitive<::ns::D>>{ *value.foo };
     }
 
     return vb.ExtractValue();
@@ -465,6 +524,21 @@ void WriteToStream(
             *value.foo
         }, sw);
     }
+}
+
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<OneOfDiscriminator>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__OneOfDiscriminator_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 OneOfDiscriminator FromJsonString(
@@ -514,10 +588,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.foo) {
-        vb["foo"] =
-            USERVER_NAMESPACE::chaotic::OneOfWithDiscriminator<&::ns::OneOfDiscriminator::kFoo_Settings, USERVER_NAMESPACE::chaotic::Primitive<::ns::A>, USERVER_NAMESPACE::chaotic::Primitive<::ns::B>>{
-                *value.foo
-            };
+        vb["foo"] = USERVER_NAMESPACE::chaotic::OneOfWithDiscriminator<&::ns::OneOfDiscriminator::kFoo_Settings, USERVER_NAMESPACE::chaotic::Primitive<::ns::A>, USERVER_NAMESPACE::chaotic::Primitive<::ns::B>>{ *value.foo };
     }
 
     return vb.ExtractValue();

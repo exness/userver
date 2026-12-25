@@ -9,6 +9,29 @@ USERVER_NAMESPACE_BEGIN
 
 namespace storages::redis::impl {
 
+void CmdWithArgs::PutArg(ExecOptions options) {
+    for (const auto& condition : options) {
+        switch (condition.GetType()) {
+            case ExecCondition::Type::kIfEq:
+                PutArg("IFEQ");
+                break;
+            case ExecCondition::Type::kIfNe:
+                PutArg("IFNE");
+                break;
+            case ExecCondition::Type::kNx:
+                PutArg("NX");
+                break;
+            case ExecCondition::Type::kXx:
+                PutArg("XX");
+                break;
+        }
+        PutArg(condition.GetKey());
+        if (condition.GetType() == ExecCondition::Type::kIfEq || condition.GetType() == ExecCondition::Type::kIfNe) {
+            PutArg(condition.GetValue());
+        }
+    }
+}
+
 void CmdWithArgs::PutArg(const char* arg) {
     UASSERT(arg);
     UASSERT(arg[0] != '\0');
@@ -27,6 +50,12 @@ void CmdWithArgs::PutArg(const std::vector<std::string>& arg) {
     }
 }
 
+void CmdWithArgs::PutArg(std::vector<std::string>&& arg) {
+    for (auto& str : arg) {
+        args_.emplace_back(std::move(str));
+    }
+}
+
 void CmdWithArgs::PutArg(const std::vector<std::pair<std::string, std::string>>& arg) {
     for (const auto& pair : arg) {
         args_.emplace_back(pair.first);
@@ -34,10 +63,24 @@ void CmdWithArgs::PutArg(const std::vector<std::pair<std::string, std::string>>&
     }
 }
 
+void CmdWithArgs::PutArg(std::vector<std::pair<std::string, std::string>>&& arg) {
+    for (auto& pair : arg) {
+        args_.emplace_back(std::move(pair.first));
+        args_.emplace_back(std::move(pair.second));
+    }
+}
+
 void CmdWithArgs::PutArg(const std::vector<std::pair<double, std::string>>& arg) {
     for (const auto& pair : arg) {
         args_.emplace_back(std::to_string(pair.first));
         args_.emplace_back(pair.second);
+    }
+}
+
+void CmdWithArgs::PutArg(std::vector<std::pair<double, std::string>>&& arg) {
+    for (auto& pair : arg) {
+        args_.emplace_back(std::to_string(pair.first));
+        args_.emplace_back(std::move(pair.second));
     }
 }
 

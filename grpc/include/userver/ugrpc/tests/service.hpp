@@ -17,6 +17,7 @@
 #include <userver/utils/statistics/storage.hpp>
 
 #include <userver/ugrpc/client/client_factory.hpp>
+#include <userver/ugrpc/client/impl/completion_queue_pool.hpp>
 #include <userver/ugrpc/impl/statistics_storage.hpp>
 #include <userver/ugrpc/server/server.hpp>
 #include <userver/ugrpc/server/service_base.hpp>
@@ -69,6 +70,9 @@ public:
     /// Server middlewares can be modified before the first RegisterService call.
     void SetServerMiddlewares(server::Middlewares middlewares);
 
+    /// Enable or disable protobuf arenas for subsequently registered services.
+    void SetUseProtobufArena(bool enabled);
+
     /// Client middlewares can be modified before the first RegisterService call.
     void SetClientMiddlewares(client::Middlewares middlewares);
 
@@ -95,17 +99,18 @@ private:
     server::ServiceConfig MakeServiceConfig();
 
     utils::statistics::Storage statistics_storage_;
-    utils::statistics::MetricsStorage metrics_storage_;
-    std::vector<utils::statistics::Entry> metrics_storage_registration_;
+    utils::statistics::MetricsStoragePtr metrics_storage_;
     dynamic_config::StorageMock config_storage_;
     std::optional<std::string> unix_socket_path_;
     utils::WithResourceScopes<server::Server> server_;
     server::Middlewares server_middlewares_;
+    bool use_protobuf_arena_{false};
     SimpleClientMiddlewarePipeline simple_client_middleware_pipeline_;
     bool middlewares_change_allowed_{true};
     testsuite::GrpcControl testsuite_;
     std::optional<std::string> endpoint_;
     utils::WithResourceScopes<ugrpc::impl::StatisticsStorage> client_statistics_storage_;
+    std::optional<client::impl::CompletionQueuePool> client_completion_queues_;
     std::optional<client::ClientFactory> client_factory_;
 };
 
@@ -121,6 +126,7 @@ struct ServiceConfigs {
     client::ClientFactorySettings client_factory_settings{};
     server::Middlewares server_middlewares{GetDefaultServerMiddlewares()};
     client::Middlewares client_middlewares{GetDefaultClientMiddlewares()};
+    bool use_protobuf_arena{false};
 };
 
 /// @brief Sets up a mini gRPC server using a single service implementation.
@@ -142,6 +148,7 @@ public:
     {
         SetServerMiddlewares(std::move(configs.server_middlewares));
         SetClientMiddlewares(std::move(configs.client_middlewares));
+        SetUseProtobufArena(configs.use_protobuf_arena);
         RegisterService(service_);
         StartServer(std::move(configs.client_factory_settings));
     }

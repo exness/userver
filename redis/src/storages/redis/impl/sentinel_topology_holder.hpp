@@ -1,5 +1,12 @@
 #pragma once
+
+#include <chrono>
+#include <optional>
+
+#include <storages/redis/impl/connection_kind.hpp>
+#include <storages/redis/impl/shard.hpp>
 #include <storages/redis/impl/topology_holder_base.hpp>
+#include <userver/compiler/impl/lifetime.hpp>
 #include <userver/engine/pulse_event.hpp>
 #include <userver/rcu/rcu.hpp>
 #include <userver/storages/redis/redis_state.hpp>
@@ -28,7 +35,9 @@ public:
         std::size_t database_index,
         const std::vector<std::string>& shard_names,
         const std::vector<ConnectionInfo>& conns,
-        ConnectionSecurity connection_security
+        ConnectionSecurity connection_security,
+        std::chrono::seconds max_disconnect_time,
+        ConnectionMode connection_mode = ConnectionMode::kCommands
     );
 
     ~SentinelTopologyHolder() override;
@@ -39,14 +48,18 @@ public:
 
     void Stop() override;
 
-    bool WaitReadyOnce(engine::Deadline deadline, WaitConnectedMode mode) override;
-    bool IsReady(const HealthCheckParams& params) const override;
+    bool WaitReadyOnce(
+        engine::Deadline deadline,
+        WaitConnectedMode mode,
+        ConnectionKind kind = ConnectionKind::kCommand
+    ) override;
+    bool IsReady(const HealthCheckParams& params, ConnectionKind kind = ConnectionKind::kCommand) const override;
 
     rcu::ReadablePtr<ClusterTopology, rcu::ExclusiveRcuTraits> GetTopology() const override;
 
     void SendUpdateClusterTopology() override;
 
-    std::shared_ptr<Redis> GetRedisInstance(const HostPort& host_port) const override;
+    std::shared_ptr<Redis> GetRedisInstance(const HostPort& host_port, ConnectionKind kind) const override;
 
     void GetStatistics(SentinelStatistics& stats, const MetricsSettings& settings) const override;
 
@@ -58,7 +71,8 @@ public:
 
     void SetConnectionInfo(const std::vector<ConnectionInfoInt>& info_array) override;
 
-    boost::signals2::signal<void(HostPort, Redis::State)>& GetSignalNodeStateChanged() override;
+    boost::signals2::signal<void(HostPort, ConnectionKind, Redis::State)>& GetSignalNodeStateChanged()
+        USERVER_IMPL_LIFETIME_BOUND override;
 
     boost::signals2::signal<void(size_t)>& GetSignalTopologyChanged() override;
 
@@ -66,7 +80,7 @@ public:
 
     Credentials GetCredentials() override;
 
-    std::string GetReadinessInfo() const override;
+    std::string GetReadinessInfo(ConnectionKind kind = ConnectionKind::kCommand) const override;
 
 private:
     std::shared_ptr<RedisConnectionHolder> CreateRedisInstance(const HostPort& host_port);
@@ -77,6 +91,7 @@ private:
     logging::LogExtra log_extra_;
     Credentials credentials_;
     const std::size_t database_index_;
+    const std::chrono::seconds max_disconnect_time_;
 
     // maps shard_name to shard_idx
     std::unordered_map<std::string, size_t> shard_by_name_;
@@ -108,14 +123,14 @@ private:
     ReplicationMonitoringSettings monitoring_settings_;
     utils::RetryBudgetSettings retry_budget_settings_;
 
-    boost::signals2::signal<void(HostPort, Redis::State)> signal_node_state_change_;
+    boost::signals2::signal<void(HostPort, ConnectionKind, Redis::State)> signal_node_state_change_;
     boost::signals2::signal<void(size_t shards_count)> signal_topology_changed_;
     std::shared_ptr<std::atomic<bool>> update_topology_flag_{std::make_shared<std::atomic<bool>>(false)};
     std::shared_ptr<utils::ScopeGuard> update_topology_guard_;
     ClusterShardHostInfos new_shard_host_info_;
     NodesStorage nodes_;
 
-    std::shared_ptr<Shard> sentinels_;
+    std::optional<Shard> sentinels_;
     std::unordered_map<HostPort, utils::datetime::SteadyCoarseClock::time_point> nodes_last_seen_time_;
     rcu::RcuMap<std::string, std::string, SingleWriterRcuMapTraits<std::string>> ip_by_fqdn_;
 
@@ -125,6 +140,7 @@ private:
     rcu::Variable<ClusterTopology, rcu::ExclusiveRcuTraits> topology_;
 
     const ConnectionSecurity connection_security_;
+    const ConnectionMode connection_mode_;
 };
 
 }  // namespace storages::redis::impl

@@ -1,18 +1,21 @@
 #include <userver/chaotic/io/userver/utils/datetime/time_point_tz.hpp>
 
+#include <chrono>
+
 #include <cctz/time_zone.h>
 #include <fmt/format.h>
 
 #include <userver/utils/assert.hpp>
 #include <userver/utils/datetime/from_string_saturating.hpp>
 #include <userver/utils/datetime_light.hpp>
+#include <userver/utils/string_literal.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
 namespace utils::datetime {
 
 namespace {
-constexpr std::string_view kZeroTimePoint = "1970-01-01T00:00:00";
+constexpr utils::StringLiteral kZeroTimePoint = "1970-01-01T00:00:00";
 }
 
 TimePointTz Convert(const std::string& str, chaotic::convert::To<TimePointTz>) {
@@ -22,7 +25,7 @@ TimePointTz Convert(const std::string& str, chaotic::convert::To<TimePointTz>) {
     UINVARIANT(s.size() >= kZeroTimePoint.size(), "Invalid datetime");
     memcpy(s.data(), kZeroTimePoint.data(), kZeroTimePoint.length());
     auto tp_tz = utils::datetime::UtcStringtime(s, utils::datetime::kRfc3339Format);
-    return TimePointTz{tp, -std::chrono::duration_cast<std::chrono::seconds>(tp_tz.time_since_epoch())};
+    return TimePointTz{tp, -std::chrono::floor<std::chrono::seconds>(tp_tz.time_since_epoch())};
 }
 
 std::string Convert(const TimePointTz& tp, chaotic::convert::To<std::string>) {

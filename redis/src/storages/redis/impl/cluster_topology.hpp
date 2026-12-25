@@ -4,6 +4,7 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -12,6 +13,7 @@
 
 #include <storages/redis/impl/cluster_shard.hpp>
 #include <storages/redis/impl/cluster_slots_query.hpp>
+#include <storages/redis/impl/connection_kind.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -45,7 +47,12 @@ public:
     );
     ~ClusterTopology();
 
-    size_t GetShardIndexBySlot(uint16_t slot) const { return slot_to_shard_.at(slot); }
+    size_t GetShardIndexBySlot(uint16_t slot) const {
+        if (cluster_shards_.empty()) {
+            return kUnknownShard;
+        }
+        return slot_to_shard_.at(slot);
+    }
 
     std::optional<size_t> GetShardByHostPort(const std::string& host_port) const {
         auto it = host_port_to_shard_.find(host_port);
@@ -54,6 +61,12 @@ public:
         }
         return it->second;
     }
+
+    /// Track subscription sources that outlive their entry in the slot map.
+    void TrackSubscriptionSources(const ClusterTopology& previous, const NodesStorage& nodes);
+
+    /// Includes former members for detecting slot moves only. Never use this for routing.
+    std::optional<size_t> GetSubscriptionSourceShard(const std::string& host_port) const;
 
     const ClusterShard& GetClusterShardByIndex(size_t index) const {
         if (index == kUnknownShard) {
@@ -68,17 +81,18 @@ public:
         return cluster_shards_.at(index);
     }
 
-    bool IsReady(const HealthCheckParams& params) const;
-    std::string GetReadinessInfo() const;
+    bool IsReady(const HealthCheckParams& params, ConnectionKind kind = ConnectionKind::kCommand) const;
+    std::string GetReadinessInfo(ConnectionKind kind = ConnectionKind::kCommand) const;
 
     bool HasSameInfos(const ClusterShardHostInfos& infos) const;
 
     const ClusterShardHostInfos& GetShardInfos() const { return infos_; }
+
+    /// Only move subscriptions when each node belongs to exactly one shard.
+    bool CanMoveSubscriptions() const { return !cluster_shards_.empty() && !has_ambiguous_nodes_; }
+
     size_t GetVersion() const { return version_; }
-    size_t GetShardsCount() const {
-        UASSERT(!cluster_shards_.empty());
-        return cluster_shards_.size();
-    }
+    size_t GetShardsCount() const { return cluster_shards_.size(); }
     std::chrono::steady_clock::time_point GetTimestamp() const { return timestamp_; }
 
     std::unordered_map<ServerId, size_t, ServerIdHasher> GetAvailableServersWeighted(
@@ -86,6 +100,8 @@ public:
         bool with_master,
         const CommandControl& cc
     ) const;
+
+    std::vector<ClusterShard::RedisConnectionPtr> GetAvailableSubscriptionNodes() const;
 
 private:
     ClusterShardHostInfos infos_;
@@ -96,6 +112,8 @@ private:
     ClusterShard super_shard_;
     std::vector<ClusterShard> cluster_shards_;
     std::unordered_map<std::string, size_t> host_port_to_shard_{};
+    std::unordered_map<std::string, size_t> former_subscription_sources_;
+    bool has_ambiguous_nodes_{false};
     size_t version_ = 0;
     std::chrono::steady_clock::time_point timestamp_{};
 };

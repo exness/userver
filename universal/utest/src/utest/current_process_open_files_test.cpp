@@ -1,15 +1,13 @@
 #include <userver/utest/current_process_open_files.hpp>
 
-#include <sys/param.h>
-
 #include <algorithm>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include <boost/filesystem.hpp>
 
 #include <userver/fs/blocking/file_descriptor.hpp>
 #include <userver/fs/blocking/temp_file.hpp>
+#include <userver/utest/assert_macros.hpp>
 
 #include <gtest/gtest.h>
 
@@ -19,12 +17,9 @@ constexpr std::string_view kTestFilePart = "test_files_listing_of_current_proc";
 
 // Mostly tests that Subprocess.CheckLogClosesFds test would detect
 // non-closed file descriptors.
-#if defined(BSD)
-// /dev/fd/* are not symlinks
-TEST(DISABLED_CurrentProcessOpenFiles, Basic) {
-#else
-TEST(CurrentProcessOpenFiles, Basic) {
-#endif
+// On BSD, entries in /dev/fd are not symlinks.
+// NOLINTNEXTLINE(google-readability-avoid-underscore-in-googletest-name)
+TEST(CurrentProcessOpenFiles, DISABLED_IN_MAC_OS_TEST_NAME(Basic)) {
     const auto file_guard = fs::blocking::TempFile::Create("/tmp", kTestFilePart);
     const auto& path = file_guard.GetPath();
 

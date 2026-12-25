@@ -1,0 +1,83 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <typeindex>
+
+#include <userver/utils/statistics/impl/metric_wrapper.hpp>
+#include <userver/utils/statistics/writer.hpp>
+
+USERVER_NAMESPACE_BEGIN
+
+namespace utils::statistics::impl {
+
+template <typename Metric>
+void ResetMetric(std::atomic<Metric>& m) {
+    static_assert(std::atomic<Metric>::is_always_lock_free, "std::atomic misuse");
+    m = Metric();
+}
+
+template <typename Metric>
+concept HasResetMetric = requires(Metric& m) { ResetMetric(m); };
+
+template <typename Metric>
+class MetricWrapperImpl final : public MetricWrapper<Metric> {
+public:
+    using MetricWrapper<Metric>::MetricWrapper;
+
+    void DumpToWriter(Writer& writer) override { writer = this->Get(); }
+
+    void Reset() override {
+        if constexpr (HasResetMetric<Metric>) {
+            ResetMetric(this->Get());
+        }
+    }
+};
+
+using MetricFactory = std::function<std::unique_ptr<MetricWrapperBase>()>;
+
+template <typename Metric, typename... Args>
+// NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward)
+MetricFactory MakeMetricFactory(Args&&... args) {
+    static_assert(!std::is_arithmetic_v<Metric>, "Type is not atomic, use std::atomic<T> instead");
+    static_assert(
+        utils::statistics::HasWriterSupport<Metric>,
+        "Provide a `void DumpMetric(utils::statistics::Writer&, const Metric&)`"
+        "function in the namespace of `Metric`."
+    );
+
+    if constexpr (sizeof...(Args) == 0) {
+        static_assert(
+            std::is_default_constructible_v<Metric>,
+            "Metric type is not default-constructible. You can pass "
+            "additional args to MetricTag to forward them to Metric."
+        );
+    } else {
+        static_assert(
+            std::is_constructible_v<Metric, const Args&...>,
+            "Metric type is not constructible from the given args"
+        );
+        static_assert(
+            (true && ... && std::is_copy_constructible_v<std::decay_t<Args>>),
+            "Metric args must be copy-constructible"
+        );
+    }
+
+    return [args...] { return std::make_unique<MetricWrapperImpl<Metric>>(args...); };
+}
+
+struct MetricKey final {
+    std::type_index idx;
+    std::string path;
+
+    bool operator==(const MetricKey& other) const noexcept { return idx == other.idx && path == other.path; }
+};
+
+void RegisterMetricInfo(const MetricKey& key, MetricFactory factory);
+
+}  // namespace utils::statistics::impl
+
+USERVER_NAMESPACE_END

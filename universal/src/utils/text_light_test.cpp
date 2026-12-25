@@ -2,26 +2,21 @@
 #include <gtest/gtest.h>
 
 #include <climits>
-
-#include <boost/algorithm/hex.hpp>
-#include <boost/algorithm/string/case_conv.hpp>
+#include <cstdint>
+#include <string>
 
 #include <userver/utest/assert_macros.hpp>
+#include <userver/utils/encoding/hex.hpp>
 #include <userver/utils/text_light.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
+using utils::encoding::ToHex;
 using utils::text::RemoveQuotes;
 
 namespace {
 
-std::string ToHex(std::string_view view) {
-    std::string result;
-    result.reserve(view.size() * 2);
-    boost::algorithm::hex(view.begin(), view.end(), std::back_inserter(result));
-    boost::algorithm::to_lower(result);
-    return result;
-}
+constexpr std::size_t kMaxAsciiPrefixSize = 80;
 
 }  // namespace
 
@@ -59,9 +54,17 @@ TEST(Text, EndsWith) {
 }
 
 TEST(Text, TrimView) {
+    EXPECT_EQ(utils::text::TrimView({}), "");
     EXPECT_EQ(utils::text::TrimView("foo"), "foo");
     EXPECT_EQ(utils::text::TrimView(" 1 "), "1");
-    EXPECT_EQ(utils::text::TrimView("  "), "");
+    EXPECT_EQ(utils::text::TrimView(" \t\r\n\f\v"), "");
+    EXPECT_EQ(utils::text::TrimView(" \t\r\n\f\v\xa0 \xa0\v\f\n\r\t "), "\xa0 \xa0");
+}
+
+TEST(Text, TrimMovedString) {
+    EXPECT_EQ(utils::text::Trim(std::string{}), "");
+    EXPECT_EQ(utils::text::Trim(std::string{" \t\r\n\f\v"}), "");
+    EXPECT_EQ(utils::text::Trim(std::string{" \tfoo bar\r\n"}), "foo bar");
 }
 
 TEST(Text, ICaseStartsWith) {
@@ -200,11 +203,51 @@ TEST(Text, SplitMultiple) {
     }
 }
 
+TEST(Text, SplitBoundaries) {
+    EXPECT_THAT(utils::text::Split({}, ","), ::testing::ElementsAre(""));
+    EXPECT_THAT(utils::text::Split(",,", ","), ::testing::ElementsAre("", ""));
+    EXPECT_THAT(utils::text::Split(",,a,#b##", ",#"), ::testing::ElementsAre("", "a", "b", ""));
+    EXPECT_THAT(utils::text::Split("a,b", ""), ::testing::ElementsAre("a,b"));
+    EXPECT_THAT(utils::text::SplitIntoStringViewVector({}, ","), ::testing::ElementsAre(""));
+}
+
+TEST(Text, SplitBinarySeparators) {
+    const std::string_view input{"a\0b\xff", 4};
+    const std::string_view separators{"\0\xff", 2};
+    EXPECT_THAT(utils::text::Split(input, separators), ::testing::ElementsAre("a", "b", ""));
+}
+
+TEST(Text, Join) {
+    EXPECT_EQ(utils::text::Join({}, ","), "");
+    EXPECT_EQ(utils::text::Join({"", "a", "", "b", ""}, ","), ",a,,b,");
+    EXPECT_EQ(utils::text::Join({"a", "b"}, ""), "ab");
+    EXPECT_EQ(utils::text::Join({"a", "b"}, std::string_view{"\0", 1}), std::string("a\0b", 3));
+}
+
 TEST(TestIsAscii, IsAscii) {
     EXPECT_TRUE(utils::text::IsAscii("valid ascii"));
 
     EXPECT_FALSE(utils::text::IsAscii("\xa0\xa1"));
 }
+
+TEST(Text, AsciiToLowerConvertsUppercaseLetters) {
+    std::string value = "ABCDEFGHIJKLMNOPQRSTUVWXYZ-abc_09";
+    utils::text::AsciiToLower(value);
+    EXPECT_EQ(value, "abcdefghijklmnopqrstuvwxyz-abc_09");
+}
+
+TEST(Text, AsciiToLowerHandlesNullBytes) {
+    std::string value{"A\0Z", 3};
+    utils::text::AsciiToLower(value);
+    EXPECT_EQ(value, (std::string{"a\0z", 3}));
+}
+
+#ifndef NDEBUG
+TEST(AsciiToLowerDeathTest, RejectsNonAscii) {
+    std::string value = "\xc3\x84";
+    UEXPECT_DEATH(utils::text::AsciiToLower(value), testing::HasSubstr("IsAscii(str)"));
+}
+#endif
 
 TEST(TestIsUtf8, IsUtf8) {
     EXPECT_TRUE(utils::text::IsUtf8("hello world"));
@@ -338,6 +381,57 @@ TEST(GetCodePointsCountTest, All) {
     ASSERT_EQ(5U, GetCodePointsCount("Антон"));
     ASSERT_EQ(11U, GetCodePointsCount("Антон anton"));
     UEXPECT_THROW(GetCodePointsCount("Ант" + bad + "он"), std::runtime_error);
+}
+
+TEST(GetCodePointsCountTest, AsciiBoundariesAndAlignment) {
+    using utils::text::utf8::GetCodePointsCount;
+    for (std::size_t size = 0; size <= kMaxAsciiPrefixSize; ++size) {
+        for (std::size_t offset = 0; offset < sizeof(std::uint64_t); ++offset) {
+            const std::string storage(size + offset, 'a');
+            EXPECT_EQ(size, GetCodePointsCount(std::string_view{storage}.substr(offset)));
+        }
+        EXPECT_EQ(size, GetCodePointsCount(std::string(size, '\0')));
+    }
+}
+
+TEST(GetCodePointsCountTest, Utf8AfterAsciiPrefix) {
+    using utils::text::utf8::GetCodePointsCount;
+    for (std::size_t size = 0; size <= kMaxAsciiPrefixSize; ++size) {
+        const std::string prefix(size, 'a');
+        EXPECT_EQ(size + 6, GetCodePointsCount(prefix + "\xc2\x80\xdf\xbfАн\xe2\x82\xac\xf0\x9f\x98\x80"));
+        EXPECT_EQ(size + 7, GetCodePointsCount(prefix + "Антон a"));
+    }
+}
+
+TEST(GetCodePointsCountTest, InvalidSuffixAfterFastPaths) {
+    using utils::text::utf8::GetCodePointsCount;
+    for (std::size_t size = 0; size <= kMaxAsciiPrefixSize; ++size) {
+        for (const std::string_view valid_suffix : {"", "Антон", "\xc2\x80\xdf\xbf"}) {
+            const auto prefix = std::string(size, 'a') + std::string(valid_suffix);
+            for (const std::string_view invalid :
+                 {"\x80",
+                  "\xc0\x80",
+                  "\xc1\xbf",
+                  "\xc2",
+                  "\xc2x",
+                  "\xdf",
+                  "\xdf\xff",
+                  "\xe0\x80\x80",
+                  "\xed\xa0\x80",
+                  "\xe2\x82",
+                  "\xf0\x80\x80\x80",
+                  "\xf4\x90\x80\x80",
+                  "\xf0\x9f\x98",
+                  "\xff"})
+            {
+                UEXPECT_THROW_MSG(
+                    GetCodePointsCount(prefix + std::string(invalid)),
+                    std::runtime_error,
+                    "GetCodePointsCount: text is not in utf-8"
+                );
+            }
+        }
+    }
 }
 
 TEST(CheckIsCString, IsCString) {

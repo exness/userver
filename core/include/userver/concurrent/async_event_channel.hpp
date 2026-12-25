@@ -3,8 +3,11 @@
 /// @file userver/concurrent/async_event_channel.hpp
 /// @brief @copybrief concurrent::AsyncEventChannel
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <typeindex>
@@ -28,6 +31,10 @@ namespace concurrent {
 
 namespace impl {
 
+struct AsyncEventChannelTestAccessor;
+
+std::shared_lock<engine::SharedMutex> DowngradeLock(std::unique_lock<engine::SharedMutex> lock);
+
 void WaitForTask(std::string_view name, engine::TaskWithResult<void>& task);
 
 [[noreturn]] void ReportAlreadySubscribed(std::string_view channel_name, std::string_view listener_name);
@@ -44,10 +51,7 @@ std::string MakeAsyncChannelName(std::string_view base, std::string_view name);
 
 inline constexpr bool kCheckSubscriptionUB = utils::impl::kEnableAssert;
 
-// During `AsyncEventSubscriberScope::Unsubscribe` or automatic teardown
-// (scope destructor / ResourceScopeStorage::BeforeDestruction), all variables
-// used by the callback must still be valid. A common cause of crashes here:
-// the subscription is removed after the captured data is destroyed.
+// Data used by the callback must remain valid until the subscription scope is destroyed.
 template <typename Func>
 void CheckDataUsedByCallbackHasNotBeenDestroyedBeforeUnsubscribing(
     std::function<void(const Func&)>& on_listener_removal,
@@ -88,12 +92,10 @@ public:
           data_(ListenersData{{}, {}})
     {}
 
-    /// @brief The constructor with `AsyncEventSubscriberScope` usage checking.
+    /// @brief Constructs a channel with a debug check for listener removal.
     ///
-    /// The constructor with a callback that is called on listener removal,
-    /// both on `Unsubscribe` and on automatic teardown. The callback takes a
-    /// reference to `Function` as input. This is useful for checking the lifetime
-    /// of data captured by the listener update function.
+    /// The callback receives the listener function when its subscription ends and can invoke it
+    /// to check the lifetime of the captured data.
     ///
     /// @note Works only in debug mode.
     ///
@@ -112,71 +114,35 @@ public:
           data_(ListenersData{{}, std::move(on_listener_removal)})
     {}
 
-    /// @brief For use in `UpdateAndListen` of specific event channels
+    /// @brief Processes the current value and subscribes to subsequent events for the lifetime of @a scopes.
     ///
-    /// Atomically calls `updater`, which should invoke `func` with the previously
-    /// sent event, and subscribes to new events as if using AddListener.
-    ///
-    /// @param id the subscriber class instance, see also a simpler `DoUpdateAndListen` overload below
-    /// @param name the name of the subscriber
-    /// @param func the callback that is called on each update
-    /// @param updater the initial `() -> void` callback that should call `func` with the current value
-    ///
-    /// @see AsyncEventSource::AddListener
-    template <typename UpdaterFunc>
-    AsyncEventSubscriberScope DoUpdateAndListen(
-        FunctionId id,
-        std::string_view name,
-        Function&& func,
-        UpdaterFunc&& updater
-    ) {
-        const std::shared_lock lock(event_mutex_);
-        std::forward<UpdaterFunc>(updater)();
-        return DoAddListener(id, name, std::move(func));
-    }
-
-    /// @overload
-    template <typename Class, typename UpdaterFunc>
-    AsyncEventSubscriberScope DoUpdateAndListen(
-        Class* obj,
-        std::string_view name,
-        void (Class::*func)(Args...),
-        UpdaterFunc&& updater
-    ) {
-        return DoUpdateAndListen(
-            FunctionId(obj),
-            name,
-            [obj, func](Args... args) { (obj->*func)(args...); },
-            std::forward<UpdaterFunc>(updater)
-        );
-    }
-
-    /// @brief Like @ref DoUpdateAndListen, but binds the subscription to @a scopes.
-    ///
-    /// Synchronously calls @a updater and subscribes with a stub that only records whether an event arrived during
-    /// construction. When the scope is entered, @a updater is called again if an event was skipped, and the stub is
-    /// replaced with @a func. Unsubscribe runs in @ref utils::ResourceScopeStorage::BeforeDestruction.
+    /// Synchronously calls @a updater and records the channel's event generation. When the scope is entered,
+    /// @a updater is called again if an event was sent during construction, then @a func is subscribed atomically
+    /// with that check. Unsubscribes on scope exit.
     ///
     /// @warning @a updater is not only invoked inline. It is stored and may run again after this call returns,
     /// when the scope is entered. Do not capture locals by reference: copy the pointers and values the updater
     /// needs (for example @c obj and @c func) and capture @c this explicitly.
+    ///
+    /// @param scopes storage that owns the subscription lifetime.
+    /// See @ref resource_scopes_parameter "where to obtain scopes".
+    /// @param id subscriber identity.
+    /// @param name subscriber name.
+    /// @param func callback invoked for channel events.
+    /// @param updater callback that reads the current state.
     template <typename UpdaterFunc>
-    void DoUpdateAndListenScoped(
+    void DoUpdateAndListen(
         utils::ResourceScopeStorage& scopes,
         FunctionId id,
         std::string_view name,
         Function&& func,
         UpdaterFunc&& updater
     ) {
-        auto state = std::make_unique<ResourceScopeState>();
-
-        {
+        const auto initial_generation = [this, &updater] {
             const std::shared_lock lock(event_mutex_);
             updater();
-            state->scope = DoAddListener(id, name, [&state_ref = *state](Args...) { state_ref.event_skipped = true; });
-            auto data = data_.Lock();
-            state->listener = data->listeners.at(id);
-        }
+            return event_generation_;
+        }();
 
         // The first callback runs synchronously in the constructor, so the subscription
         // lifetime must be longer than that of other scope types.
@@ -184,28 +150,39 @@ public:
         scopes.Register(
             utils::impl::InternalTag{},
             kPriority,
-            [state = std::move(state), func = std::move(func), updater = std::forward<UpdaterFunc>(updater)]() mutable {
-                const std::shared_lock sema_lock(state->listener->sema);
-                // listener callback cannot run in parallel here.
-                if (state->event_skipped) {
+            [this,
+             id,
+             name = std::string{name},
+             initial_generation,
+             func = std::move(func),
+             updater = std::forward<UpdaterFunc>(updater)]() mutable {
+                const std::shared_lock lock(event_mutex_);
+                if (event_generation_ != initial_generation) {
                     updater();
                 }
-                state->listener->callback = std::move(func);
-                return std::move(state->scope);
+                DoAddListener(id, name, std::move(func));
+                using SubscriberScope = typename AsyncEventSource<Args...>::AsyncEventSubscriberScope;
+                return SubscriberScope(utils::impl::InternalTag{}, *this, id);
             }
         );
     }
 
     /// @overload
+    /// @param scopes storage that owns the subscription lifetime.
+    /// See @ref resource_scopes_parameter "where to obtain scopes".
+    /// @param obj object on which to invoke the callback.
+    /// @param name subscriber name.
+    /// @param func member function to invoke.
+    /// @param updater callback that reads the current state.
     template <typename Class, typename UpdaterFunc>
-    void DoUpdateAndListenScoped(
+    void DoUpdateAndListen(
         utils::ResourceScopeStorage& scopes,
         Class* obj,
         std::string_view name,
         void (Class::*func)(Args...),
         UpdaterFunc&& updater
     ) {
-        DoUpdateAndListenScoped(
+        DoUpdateAndListen(
             scopes,
             FunctionId(obj),
             name,
@@ -226,24 +203,22 @@ public:
         };
         std::vector<Task> tasks;
 
-        // Try to obtain unique lock for event_mutex_ to serialize
-        // calls to SendEvent()
-        event_mutex_.lock();
-
-        // Now downgrade the lock to shared to allow new subscriptions
-        event_mutex_.unlock_and_lock_shared();
-
-        // And ensure the lock releases in case of an exception
-        std::shared_lock<engine::SharedMutex> tmp_lock{event_mutex_, std::adopt_lock};
-
-        // Now we want to create N subtasks for callbacks,
-        // which must hold event_mutex_'s std::shared_lock.
-        // A naive implementation would create std::shared_lock{event_mutex_} for each subtask,
-        // however, it might deadlock if any parallel SendEvent() is called and is blocked on
-        // event_mutex_.lock(). It happens due to strict prioritization of writers above readers
-        // in SharedMutex: if there is any pending writer, nobody may lock the mutex for read.
+        std::shared_lock<engine::SharedMutex> tmp_lock;
         {
+            // Try to obtain unique lock for event_mutex_ to serialize
+            // calls to SendEvent()
+            std::unique_lock lock(event_mutex_);
             auto data = data_.Lock();
+            ++event_generation_;
+
+            tmp_lock = impl::DowngradeLock(std::move(lock));
+
+            // Now we want to create N subtasks for callbacks,
+            // which must hold event_mutex_'s std::shared_lock.
+            // A naive implementation would create std::shared_lock{event_mutex_} for each subtask,
+            // however, it might deadlock if any parallel SendEvent() is called and is blocked on
+            // event_mutex_.lock(). It happens due to strict prioritization of writers above readers
+            // in SharedMutex: if there is any pending writer, nobody may lock the mutex for read.
             auto& listeners = data->listeners;
             tasks.reserve(listeners.size());
 
@@ -270,12 +245,14 @@ public:
     const std::string& Name() const noexcept { return name_; }
 
 private:
+    friend struct impl::AsyncEventChannelTestAccessor;
+
     struct Listener final {
         // 'sema' with data_.Lock() are used to synchronize removal 'Listener' from ListenersData::listeners
         mutable engine::Semaphore sema;
 
         std::string name;
-        mutable Function callback;
+        Function callback;
         std::string task_name;
 
         Listener(std::string name, Function callback, std::string task_name)
@@ -286,19 +263,12 @@ private:
         {}
     };
 
-    struct ResourceScopeState {
-        bool event_skipped{false};
-        std::shared_ptr<const Listener> listener;
-        // Must be the last field: while the subscription is alive, the fields above remain valid for the stub callback.
-        AsyncEventSubscriberScope scope;
-    };
-
     struct ListenersData final {
         std::unordered_map<FunctionId, std::shared_ptr<const Listener>, FunctionId::Hash> listeners;
         OnRemoveCallback on_listener_removal;
     };
 
-    void RemoveListener(FunctionId id, [[maybe_unused]] UnsubscribingKind kind) noexcept final {
+    void RemoveListener(FunctionId id) noexcept final {
         const engine::TaskCancellationBlocker blocker;
         const std::shared_lock lock(event_mutex_);
         std::shared_ptr<const Listener> listener;
@@ -338,7 +308,7 @@ private:
         }
     }
 
-    AsyncEventSubscriberScope DoAddListener(FunctionId id, std::string_view name, Function&& func) final {
+    void DoAddListener(FunctionId id, std::string_view name, Function&& func) final {
         UASSERT(id);
 
         auto data = data_.Lock();
@@ -351,19 +321,18 @@ private:
         if (!success) {
             impl::ReportAlreadySubscribed(Name(), name);
         }
-        return AsyncEventSubscriberScope(utils::impl::InternalTag{}, *this, id);
     }
 
     const std::string name_;
     concurrent::Variable<ListenersData> data_;
 
-    // event_mutex_ is required only for event serialization,
-    // it doesn't protect any data. The mutex is unique locked
+    // The mutex is unique locked
     // for new event publishing, and is shared locked for calling callbacks.
     // If any callback is working, no new event publishing is possible.
     // It *is* possible to re-subscribe on async channel while another callback
     // operates.
     mutable engine::SharedMutex event_mutex_;
+    mutable std::uint64_t event_generation_{0};
 };
 
 }  // namespace concurrent

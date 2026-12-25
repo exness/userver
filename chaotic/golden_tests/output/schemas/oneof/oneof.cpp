@@ -8,6 +8,21 @@
 
 namespace ns {
 
+bool MayParseAs(
+    const USERVER_NAMESPACE::formats::json::Value& value,
+    USERVER_NAMESPACE::formats::parse::To<OneOf>)
+{
+    if (!value.IsObject() && !value.IsNull()) {
+        return false;
+    }
+    for (auto it = value.begin(), end = value.end(); it != end; ++it) {
+        if (!k__ns__OneOf_PropertiesNames.Contains(it.GetName())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 OneOf FromJsonString(
     std::string_view json,
     USERVER_NAMESPACE::formats::parse::To<OneOf>)
@@ -67,10 +82,7 @@ USERVER_NAMESPACE::formats::json::Value Serialize(
     USERVER_NAMESPACE::formats::json::ValueBuilder vb
             = USERVER_NAMESPACE::formats::common::Type::kObject;
     if (value.foo) {
-        vb["foo"] =
-            USERVER_NAMESPACE::chaotic::Variant<USERVER_NAMESPACE::chaotic::Primitive<int>,USERVER_NAMESPACE::chaotic::Primitive<std::string>>{
-                *value.foo
-            };
+        vb["foo"] = USERVER_NAMESPACE::chaotic::Variant<USERVER_NAMESPACE::chaotic::Primitive<int>,USERVER_NAMESPACE::chaotic::Primitive<std::string>>{ *value.foo };
     }
 
     return vb.ExtractValue();

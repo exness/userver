@@ -1,9 +1,10 @@
 #include <storages/postgres/tests/util_pgtest.hpp>
 
-#include <boost/algorithm/string.hpp>
-
 #include <userver/concurrent/background_task_storage.hpp>
+#include <userver/engine/io/exception.hpp>
+#include <userver/engine/io/sockaddr.hpp>
 #include <userver/utils/statistics/metrics_storage.hpp>
+#include <userver/utils/text_light.hpp>
 
 #include <storages/postgres/default_command_controls.hpp>
 #include <storages/postgres/detail/connection.hpp>
@@ -11,8 +12,12 @@
 
 #include <fmt/format.h>
 
+#include <sys/socket.h>
+
+#include <cerrno>
 #include <iomanip>
 #include <string_view>
+#include <utility>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -92,17 +97,26 @@ pg::DsnList PostgreSQLBase::GetDsnListFromEnv() {
         return {pg::Dsn{"postgresql://"}};
     }
 
-    std::vector<std::string> conn_list;
-    boost::split(conn_list, conn_list_env, [](char c) { return c == ';'; }, boost::token_compress_on);
-
     pg::DsnList dsn_list;
-    for (auto conn : conn_list) {
+    for (auto& conn : utils::text::Split(conn_list_env, ";")) {
         dsn_list.insert(dsn_list.end(), pg::Dsn{std::move(conn)});
     }
     return dsn_list;
 }
 
-pg::Dsn PostgreSQLBase::GetUnavailableDsn() { return pg::Dsn{"postgresql://testsuite@localhost:2345/postgres"}; }
+pg::Dsn PostgreSQLBase::GetUnavailableDsn() {
+    if (!unavailable_socket_) {
+        engine::io::Socket socket{engine::io::AddrDomain::kInet, engine::io::SocketType::kTcp};
+        const auto address = engine::io::Sockaddr::MakeIPv4LoopbackAddress();
+        // Socket::Bind enables address reuse. Bind exclusively and keep the port non-listening.
+        if (::bind(socket.Fd(), address.Data(), address.Size()) != 0) {
+            throw engine::io::IoSystemError(errno, "reserving an unavailable PostgreSQL port");
+        }
+        unavailable_socket_ = std::move(socket);
+    }
+    const auto port = unavailable_socket_.Getsockname().Port();
+    return pg::Dsn{fmt::format("postgresql://testsuite@127.0.0.1:{}/postgres", port)};
+}
 
 storages::postgres::detail::ConnectionPtr PostgreSQLBase::MakeConnection(
     const storages::postgres::Dsn& dsn,

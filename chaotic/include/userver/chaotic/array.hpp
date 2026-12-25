@@ -1,7 +1,12 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <exception>
+#include <string_view>
 #include <vector>
 
+#include <userver/chaotic/exception.hpp>
 #include <userver/chaotic/validators.hpp>
 #include <userver/formats/json/string_builder_fwd.hpp>
 #include <userver/formats/json/value.hpp>
@@ -12,6 +17,33 @@
 USERVER_NAMESPACE_BEGIN
 
 namespace chaotic {
+
+namespace impl {
+
+// A custom conversion or container can change the number or identity of the resulting elements.
+template <typename... Validators, typename T>
+T ValidateArrayDefault(T value, std::string_view path) {
+    const auto report_error = [path](std::string_view message) { throw ArrayDefaultError(message, path); };
+    (Validators::Validate(value, report_error), ...);
+    return value;
+}
+
+template <typename Descriptor, typename Value, typename DefaultGetter>
+auto ParseArrayField(const Value& value, DefaultGetter get_default) {
+    if (value.IsMissing()) {
+        try {
+            return get_default();
+        } catch (const ArrayDefaultError& error) {
+            throw chaotic::Error<Value>(error.what());
+        } catch (const std::exception& error) {
+            chaotic::ThrowForValue(error.what(), value);
+        }
+    }
+    value.CheckArray();
+    return value.template As<Descriptor>();
+}
+
+}  // namespace impl
 
 template <typename ItemType, typename UserType, typename... Validators>
 struct Array final {
@@ -25,7 +57,11 @@ UserType Parse(const Value& value, formats::parse::To<Array<ItemType, UserType, 
 
     UserType arr;
     if constexpr (meta::IsReservable<UserType>) {
-        arr.reserve(value.GetSize());
+        auto size = value.GetSize();
+        if constexpr (requires { arr.max_size(); }) {
+            size = std::min<std::size_t>(size, arr.max_size());
+        }
+        arr.reserve(size);
     }
     // Note: call arr.end() *after* reserve() as the latter may invalidate end()
     auto inserter = std::inserter(arr, arr.end());
@@ -59,6 +95,9 @@ Parse(const Value& value, formats::parse::To<Array<ItemType, std::vector<formats
 template <typename Value, typename ItemType, typename UserType, typename... Validators>
 Value Serialize(const Array<ItemType, UserType, Validators...>& ps, formats::serialize::To<Value>) {
     typename Value::Builder vb{formats::common::Type::kArray};
+    if constexpr (requires { vb.Reserve(ps.value.size()); }) {
+        vb.Reserve(ps.value.size());
+    }
     for (const auto& item : ps.value) {
         vb.PushBack(ItemType{item});
     }

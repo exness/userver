@@ -19,7 +19,8 @@
 #include <storages/redis/impl/command.hpp>
 #include <storages/redis/impl/redis.hpp>
 #include <storages/redis/impl/sentinel_impl.hpp>
-#include <storages/redis/impl/subscribe_sentinel.hpp>
+#include <storages/redis/impl/subscription_load_monitor.hpp>
+#include <storages/redis/impl/subscription_storage.hpp>
 
 #include "command_control_impl.hpp"
 
@@ -102,10 +103,16 @@ Sentinel::Sentinel(
     : shard_group_name_(shard_group_name),
       thread_pools_(thread_pools),
       secdist_default_command_control_(creation_config.command_control),
+      secdist_default_subscription_command_control_(creation_config.subscription_command_control
+                                                        .value_or(creation_config.command_control)),
       testsuite_redis_control_(testsuite_redis_control),
-      is_in_cluster_mode_(creation_config.key_shard_factory.IsClusterStrategy())
+      is_in_cluster_mode_(creation_config.key_shard_factory.IsClusterStrategy()),
+      per_channel_stats_enabled_(creation_config.per_channel_stats_enabled),
+      subscription_balancing_settings_(creation_config.subscription_balancing),
+      subscriber_default_command_control_(secdist_default_subscription_command_control_)
 {
     config_default_command_control_.Set(std::make_shared<CommandControl>(secdist_default_command_control_));
+    const bool enable_subscriptions = HasSubscriptions(creation_config.connection_mode);
 
     if (!thread_pools_) {
         throw std::runtime_error("can't create Sentinel with empty thread_pools");
@@ -132,6 +139,10 @@ Sentinel::Sentinel(
             database_index
         );
     });
+    if (enable_subscriptions) {
+        InitSubscriptionStorage(shards);
+        InitLoadMonitor();
+    }
 }
 
 Sentinel::~Sentinel() { Stop(); }
@@ -140,13 +151,17 @@ void Sentinel::Start() {
     sentinel_thread_control_->RunInEvLoopSyncWithResult([this] { impl_->Start(); });
 }
 
-void Sentinel::WaitConnectedDebug(bool allow_empty_slaves) { impl_->WaitConnectedDebug(allow_empty_slaves); }
-
-void Sentinel::WaitConnectedOnce(RedisWaitConnected wait_connected) {
-    impl_->WaitConnectedOnce(wait_connected.MergeWith(testsuite_redis_control_));
+void Sentinel::WaitConnectedDebug(bool allow_empty_slaves, ConnectionKind kind) {
+    impl_->WaitConnectedDebug(allow_empty_slaves, kind);
 }
 
-bool Sentinel::IsReady(const HealthCheckParams& params) const { return impl_->IsReady(params); }
+void Sentinel::WaitConnectedOnce(RedisWaitConnected wait_connected, ConnectionKind kind) {
+    impl_->WaitConnectedOnce(wait_connected.MergeWith(testsuite_redis_control_), kind);
+}
+
+bool Sentinel::IsReady(const HealthCheckParams& params, ConnectionKind kind) const {
+    return impl_->IsReady(params, kind);
+}
 
 void Sentinel::ForceUpdateHosts() { impl_->ForceUpdateHosts(); }
 
@@ -170,7 +185,14 @@ std::shared_ptr<Sentinel> Sentinel::CreateSentinel(
 
     LOG_DEBUG() << "redis command_control:" << creation_config.command_control.ToString();
     std::shared_ptr<storages::redis::impl::Sentinel> client;
-    if (!shards.empty() && !conns.empty()) {
+    const bool subscription_only = creation_config.connection_mode == ConnectionMode::kSubscriptions;
+    const auto database_index = subscription_only ? 0 : settings.database_index;
+    if (subscription_only && settings.database_index != 0) {
+        LOG_WARNING()
+            << "`database index` has no effect on subscriptions. Publishing on database " << settings.database_index
+            << " will be heard by subscribers on all other databases.";
+    }
+    if (subscription_only || (!shards.empty() && !conns.empty())) {
         client = std::make_shared<storages::redis::impl::Sentinel>(
             thread_pools,
             shards,
@@ -181,7 +203,7 @@ std::shared_ptr<Sentinel> Sentinel::CreateSentinel(
             dynamic_config_source,
             creation_config,
             testsuite_redis_control,
-            settings.database_index
+            database_index
         );
         client->Start();
     }
@@ -191,6 +213,12 @@ std::shared_ptr<Sentinel> Sentinel::CreateSentinel(
 
 void Sentinel::Stop() noexcept {
     if (impl_) {
+        if (load_monitor_) {
+            load_monitor_->Stop();
+        }
+        if (subscription_storage_) {
+            subscription_storage_->Stop();
+        }
         // ev watchers could be performing right now, so we have to call Stop() before impl_.reset() to make sure
         // that watchers stop and do not get impl_ == nullptr during their run.
         impl_->Stop();
@@ -209,7 +237,7 @@ std::unordered_map<ServerId, size_t, ServerIdHasher> Sentinel::GetAvailableServe
     bool with_master,
     const CommandControl& cc
 ) const {
-    return impl_->GetAvailableServersWeighted(shard_idx, with_master, GetCommandControl(cc));
+    return impl_->GetAvailableServersWeighted(shard_idx, with_master, cc);
 }
 
 void Sentinel::AsyncCommand(CommandPtr command, bool master, size_t shard) {
@@ -223,17 +251,13 @@ void Sentinel::AsyncCommand(CommandPtr command, bool master, size_t shard) {
     if (CommandControlImpl{command->control}.force_request_to_master) {
         master = true;
     }
-    if (command->control.force_shard_idx) {
-        if (IsInClusterMode()) {
-            throw InvalidArgumentException("force_shard_idx is not supported in RedisCluster mode");
-        }
-        if (shard != *command->control.force_shard_idx) {
-            throw InvalidArgumentException(
-                "shard index in argument differs from force_shard_idx in "
-                "command_control (" +
-                std::to_string(shard) + " != " + std::to_string(*command->control.force_shard_idx) + ')'
-            );
-        }
+    CheckForcedShard(command->control);
+    if (command->control.force_shard_idx && shard != *command->control.force_shard_idx) {
+        throw InvalidArgumentException(
+            "shard index in argument differs from force_shard_idx in "
+            "command_control (" +
+            std::to_string(shard) + " != " + std::to_string(*command->control.force_shard_idx) + ')'
+        );
     }
     CheckShardIdx(shard);
     try {
@@ -255,15 +279,8 @@ void Sentinel::AsyncCommand(CommandPtr command, const std::string& key, bool mas
     if (CommandControlImpl{command->control}.force_request_to_master) {
         master = true;
     }
-    size_t shard = 0;
-    if (command->control.force_shard_idx) {
-        if (IsInClusterMode()) {
-            throw InvalidArgumentException("force_shard_idx is not supported in RedisCluster mode");
-        }
-        shard = *command->control.force_shard_idx;
-    } else {
-        shard = impl_->ShardByKey(key);
-    }
+    CheckForcedShard(command->control);
+    const auto shard = command->control.force_shard_idx ? *command->control.force_shard_idx : impl_->ShardByKey(key);
 
     CheckShardIdx(shard);
     try {
@@ -295,6 +312,12 @@ std::string Sentinel::CreateTmpKey(const std::string& key, std::string prefix) {
 size_t Sentinel::ShardByKey(const std::string& key) const { return impl_->ShardByKey(key); }
 
 size_t Sentinel::ShardsCount() const { return impl_->ShardsCount(); }
+
+void Sentinel::CheckForcedShard(const CommandControl& control) const {
+    if (control.force_shard_idx && IsInClusterMode()) {
+        throw InvalidArgumentException("force_shard_idx is not supported in RedisCluster mode");
+    }
+}
 
 void Sentinel::CheckShardIdx(size_t shard_idx) const { CheckShardIdx(shard_idx, ShardsCount()); }
 

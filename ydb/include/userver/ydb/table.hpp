@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <string>
 
 #include <ydb-cpp-sdk/client/query/client.h>
 #include <ydb-cpp-sdk/client/query/query.h>
@@ -84,8 +85,18 @@ public:
     ~TableClient();
     /// @endcond
 
+    /// @brief Capture the current database connection for a sequence of operations.
+    /// The returned client ignores subsequent routing updates and shares query
+    /// settings and statistics with this client. In-flight operations can finish
+    /// on the captured database while new snapshots follow the updated route.
+    std::shared_ptr<TableClient> GetSnapshot() const;
+
+    /// @brief Return the configured database name or alias of the selected connection.
+    /// A client obtained with @ref ydb::TableClient::GetSnapshot keeps the same name across routing updates.
+    std::string GetDatabaseName() const;
+
     /// Query for creating/deleting tables
-    void ExecuteSchemeQuery(const std::string& query);
+    void ExecuteSchemeQuery(const Query& query);
 
     void MakeDirectory(const std::string& path, MakeDirectorySettings query_settings = {});
     void RemoveDirectory(const std::string& path, RemoveDirectorySettings query_settings = {});
@@ -109,8 +120,8 @@ public:
     /// client.ExecuteDataQuery(query, "name1", value1, "name2", value2, ...);
     /// @endcode
     ///
-    /// @warning ExecuteDataQuery returns no more than 1000 rows. Consider @ref #ExecuteQuery instead, but make sure
-    ///          that it works for your case.
+    /// @warning ExecuteDataQuery returns no more than 1000 rows. Consider @ref ydb::TableClient::ExecuteQuery
+    ///          if it fits your use case.
     ///
     /// Use ydb::PreparedArgsBuilder for storing a generic buffer of query params if needed.
     ///
@@ -118,6 +129,8 @@ public:
     /// for more info.
     ///
     /// @{
+
+    /// @brief Executes a YQL data query with the default operation settings.
     template <typename... Args>
     ExecuteResponse ExecuteDataQuery(const Query& query, Args&&... args);
 
@@ -140,6 +153,9 @@ public:
     /// The user-provided function receives a TxActor for executing queries
     /// and returns TxAction::kCommit or TxAction::kRollback. On transient
     /// errors the whole function is retried automatically.
+    /// An exception from the function is preserved even if rollback also fails.
+    /// A failed rollback discards the session before the next attempt.
+    /// Rollback errors propagate when the function returns @ref ydb::TxAction::kRollback.
     ///
     /// @code
     /// client.RetryTx("my_tx", {.retries = 3},
@@ -236,6 +252,8 @@ public:
     /// It is convenient to keep YQL queries in separate files, see @ref scripts/docs/en/userver/sql_files.md
     /// for more info.
     /// @{
+
+    /// @brief Executes a YQL query through the YDB Query SDK with the default operation settings.
     template <typename... Args>
     ExecuteResponse ExecuteQuery(const Query& query, Args&&... args);
 
@@ -294,6 +312,8 @@ private:
     template <typename Settings>
     friend class impl::RequestContext;
 
+    TableClient(const TableClient& source, utils::SharedRef<impl::Connection> connection);
+
     // Currently active connection (never null after construction).
     impl::Connection& CurrentConnection() const noexcept;
 
@@ -321,7 +341,7 @@ private:
 
     dynamic_config::Source config_source_;
     const OperationSettings default_settings_;
-    std::unique_ptr<impl::Stats> stats_;
+    std::shared_ptr<impl::Stats> stats_;
 
     // Connections are permanent: none is destroyed while the component lives
     // (each is held by its home `own_connection_`), so the raw selector below is

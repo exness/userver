@@ -2,24 +2,21 @@
 
 #include <dynamic_config/variables/USERVER_GRPC_CLIENT_ENABLE_DEADLINE_PROPAGATION.hpp>
 
-#include <fmt/format.h>
-
 #include <string>
 
 #include <userver/http/url.hpp>
-#include <userver/tracing/manager.hpp>
-#include <userver/tracing/opentelemetry.hpp>
 #include <userver/tracing/tags.hpp>
 #include <userver/utils/algo.hpp>
 #include <userver/utils/assert.hpp>
 #include <userver/utils/impl/source_location.hpp>
 
 #include <userver/ugrpc/client/impl/call_params.hpp>
-#include <userver/ugrpc/client/impl/tracing.hpp>
 #include <userver/ugrpc/client/middlewares/base.hpp>
+#include <userver/ugrpc/impl/static_service_metadata.hpp>
 #include <userver/ugrpc/impl/to_string.hpp>
 
 #include <ugrpc/client/impl/call_options_accessor.hpp>
+#include <ugrpc/client/impl/tracing.hpp>
 #include <ugrpc/impl/rpc_metadata.hpp>
 
 USERVER_NAMESPACE_BEGIN
@@ -46,28 +43,6 @@ void AddServiceMethodTags(
     span.AddNonInheritableTag(tracing::kRpcMethod, std::string{method_name});
 }
 
-void AddTracingMetadata(grpc::ClientContext& client_context, const tracing::Span& span) {
-    if (const auto span_id = span.GetSpanIdForChildLogs()) {
-        client_context.AddMetadata(ugrpc::impl::kXYaTraceId, ugrpc::impl::ToGrpcString(span.GetTraceId()));
-        client_context.AddMetadata(ugrpc::impl::kXYaSpanId, ugrpc::impl::ToGrpcString(*span_id));
-        client_context.AddMetadata(ugrpc::impl::kXYaRequestId, ugrpc::impl::ToGrpcString(span.GetLink()));
-
-        const auto flags_hex = fmt::format("{:02x}", static_cast<unsigned>(tracing::GetInheritedOtelTraceFlags()));
-        auto traceparent = tracing::opentelemetry::BuildTraceParentHeader(span.GetTraceId(), *span_id, flags_hex);
-
-        if (!traceparent.has_value()) {
-            LOG_LIMITED_DEBUG("Cannot build opentelemetry traceparent header ({})", traceparent.error());
-            return;
-        }
-        client_context.AddMetadata(ugrpc::impl::kTraceParent, ugrpc::impl::ToGrpcString(traceparent.value()));
-
-        const auto tracestate = tracing::GetInheritedOtelTraceState();
-        if (!tracestate.empty()) {
-            client_context.AddMetadata(ugrpc::impl::kTraceState, ugrpc::impl::ToGrpcString(tracestate));
-        }
-    }
-}
-
 }  // namespace
 
 RpcConfigValues::RpcConfigValues(const dynamic_config::Snapshot& config)
@@ -77,8 +52,8 @@ RpcConfigValues::RpcConfigValues(const dynamic_config::Snapshot& config)
 CallState::CallState(CallParams&& params)
     : method_stubs_(std::move(params.method_stubs)),
       client_name_(params.client_name),
-      call_name_(std::move(params.call_name)),
       rpc_type_(params.rpc_type),
+      method_path_(std::move(params.method_path)),
       stats_scope_(params.statistics),
       queue_(params.queue),
       config_values_(params.config),
@@ -88,11 +63,14 @@ CallState::CallState(CallParams&& params)
 {
     UINVARIANT(!client_name_.empty(), "client name should not be empty");
 
-    ConstructSpan(span_, call_name_.Get());
-    AddServiceMethodTags(span_->Get(), params.endpoint, params.service_name, params.method_name);
+    ConstructSpan(span_, GetCallName());
+    const auto method_name_parts = ugrpc::impl::ParseMethodName(GetMethodPath());
+    AddServiceMethodTags(span_->Get(), params.endpoint, method_name_parts.service_name, method_name_parts.method_name);
 }
 
 ugrpc::impl::StubAny& CallState::GetStub() const noexcept { return method_stubs_.GetStub(); }
+
+grpc::GenericStub& CallState::GetGenericStub() const noexcept { return method_stubs_.GetGenericStub(); }
 
 void CallState::SetClientContext(std::unique_ptr<grpc::ClientContext> client_context) noexcept {
     client_context_ = std::move(client_context);
@@ -110,9 +88,15 @@ grpc::ClientContext& CallState::GetClientContext() noexcept {
 
 std::string_view CallState::GetClientName() const noexcept { return client_name_; }
 
-std::string_view CallState::GetCallName() const noexcept { return call_name_.Get(); }
+std::string_view CallState::GetCallName() const noexcept { return ugrpc::impl::GetCallName(GetMethodPath()); }
+
+std::string_view CallState::GetEndpoint() const noexcept { return method_stubs_.GetEndpoint(); }
+
+AuthType CallState::GetAuthType() const noexcept { return method_stubs_.GetAuthType(); }
 
 RpcType CallState::GetRpcType() const noexcept { return rpc_type_; }
+
+const grpc::string& CallState::GetMethodPath() const noexcept { return method_path_; }
 
 tracing::Span& CallState::GetSpan() noexcept {
     UASSERT(span_);
@@ -138,11 +122,22 @@ void CallState::SetDeadlinePropagated() noexcept {
     is_deadline_propagated_ = true;
 }
 
+void CallState::SetRequestSizeBytes(std::optional<std::size_t> size) noexcept { request_size_bytes_ = size; }
+
+std::optional<std::size_t> CallState::GetRequestSizeBytes() const noexcept { return request_size_bytes_; }
+
+void CallState::SetResponseSizeBytes(std::optional<std::size_t> size) noexcept { response_size_bytes_ = size; }
+
+std::optional<std::size_t> CallState::GetResponseSizeBytes() const noexcept { return response_size_bytes_; }
+
 void CallState::Commit() noexcept { committed_.store(true, std::memory_order_release); }
 
 grpc::ClientContext& CallState::GetClientContextCommitted() {
     UINVARIANT(committed_.load(std::memory_order_acquire), "Call state should be committed");
-    UINVARIANT(client_context_, "GetClientContext should not be called on cancelled RPC");
+    UINVARIANT(
+        client_context_,
+        "GetClientContext should not be called after RPC cancellation or serialization failure"
+    );
     return *client_context_;
 }
 

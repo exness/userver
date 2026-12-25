@@ -1,123 +1,73 @@
 #include <userver/server/request/request_context.hpp>
 
-#include <memory>
-#include <stdexcept>
+#include <optional>
+#include <utility>
 
 #include <server/request/internal_request_context.hpp>
-#include <userver/utils/algo.hpp>
-#include <userver/utils/impl/transparent_hash.hpp>
+#include <userver/utils/assert.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
 namespace server::request {
 
-class RequestContext::Impl final {
-public:
-    utils::AnyMovable& SetUserAnyData(utils::AnyMovable&& data);
-    utils::AnyMovable& GetUserAnyData();
-    utils::AnyMovable* GetUserAnyDataOptional() noexcept;
-    void EraseUserAnyData() noexcept;
+struct RequestContext::Impl final {
+    struct HandlerData final {
+        utils::AnyStorage<StorageContext> storage_context;
+        impl::InternalRequestContext internal_context;
+    };
 
-    utils::AnyMovable& SetAnyData(std::string&& name, utils::AnyMovable&& data);
-    utils::AnyMovable& GetAnyData(std::string_view name);
-    utils::AnyMovable* GetAnyDataOptional(std::string_view name) noexcept;
-    void EraseAnyData(std::string_view name) noexcept;
+    HandlerData& GetHandlerData() noexcept {
+        UASSERT(handler_data);
+        return *handler_data;
+    }
 
-    impl::InternalRequestContext& GetInternalContext() noexcept;
+    const HandlerData& GetHandlerData() const noexcept {
+        UASSERT(handler_data);
+        return *handler_data;
+    }
 
-private:
-    utils::AnyMovable user_data_;
-    utils::impl::TransparentMap<std::string, utils::AnyMovable> named_datum_;
-    impl::InternalRequestContext internal_context_;
+    logging::AccessTskvLogExtra access_tskv_log_extra;
+    std::optional<HandlerData> handler_data{std::in_place};
 };
 
-utils::AnyMovable& RequestContext::Impl::SetUserAnyData(utils::AnyMovable&& data) {
-    if (user_data_.HasValue()) {
-        throw std::runtime_error("UserData is already stored in RequestContext");
-    }
-    user_data_ = std::move(data);
-    return user_data_;
-}
-
-utils::AnyMovable& RequestContext::Impl::GetUserAnyData() {
-    if (!user_data_.HasValue()) {
-        throw std::runtime_error("No data stored in RequestContext");
-    }
-    return user_data_;
-}
-
-utils::AnyMovable* RequestContext::Impl::GetUserAnyDataOptional() noexcept {
-    if (!user_data_.HasValue()) {
-        return nullptr;
-    }
-    return &user_data_;
-}
-
-void RequestContext::Impl::EraseUserAnyData() noexcept { user_data_.Reset(); }
-
-utils::AnyMovable& RequestContext::Impl::SetAnyData(std::string&& name, utils::AnyMovable&& data) {
-    auto res = named_datum_.emplace(std::move(name), std::move(data));
-    if (!res.second) {
-        throw std::runtime_error("Data with name '" + res.first->first + "' is already registered in RequestContext");
-    }
-    return res.first->second;
-}
-
-utils::AnyMovable& RequestContext::Impl::GetAnyData(std::string_view name) {
-    auto* ptr = GetAnyDataOptional(name);
-    if (!ptr) {
-        throw std::runtime_error("Data with name '" + std::string{name} + "' is not registered in RequestContext");
-    }
-    return *ptr;
-}
-
-utils::AnyMovable* RequestContext::Impl::GetAnyDataOptional(std::string_view name) noexcept {
-    return utils::FindOrNullptr(named_datum_, name);
-}
-
-void RequestContext::Impl::EraseAnyData(std::string_view name) noexcept {
-    auto it = named_datum_.find(name);
-    if (it == named_datum_.end()) {
-        return;
-    }
-    named_datum_.erase(it);
-}
-
-impl::InternalRequestContext& RequestContext::Impl::GetInternalContext() noexcept { return internal_context_; }
-
 RequestContext::RequestContext() = default;
+
+RequestContext::RequestContext(utils::impl::InternalTag, RequestContext&& other) noexcept
+    : RequestContext(std::move(other))
+{}
 
 RequestContext::RequestContext(RequestContext&&) noexcept = default;
 
 RequestContext::~RequestContext() = default;
 
-utils::AnyMovable& RequestContext::SetUserAnyData(utils::AnyMovable&& data) {
-    return impl_->SetUserAnyData(std::move(data));
+const dynamic_config::Snapshot& RequestContext::GetInitialDynamicConfig() const {
+    return impl_->GetHandlerData().internal_context.GetConfigSnapshot();
 }
 
-utils::AnyMovable& RequestContext::GetUserAnyData() { return impl_->GetUserAnyData(); }
-
-utils::AnyMovable* RequestContext::GetUserAnyDataOptional() noexcept { return impl_->GetUserAnyDataOptional(); }
-
-void RequestContext::EraseUserAnyData() noexcept { impl_->EraseUserAnyData(); }
-
-utils::AnyMovable& RequestContext::SetAnyData(std::string&& name, utils::AnyMovable&& data) {
-    return impl_->SetAnyData(std::move(name), std::move(data));
+utils::AnyStorage<StorageContext>& RequestContext::GetStorageContext() noexcept USERVER_IMPL_LIFETIME_BOUND {
+    return impl_->GetHandlerData().storage_context;
 }
 
-utils::AnyMovable& RequestContext::GetAnyData(std::string_view name) { return impl_->GetAnyData(name); }
-
-utils::AnyMovable* RequestContext::GetAnyDataOptional(std::string_view name) noexcept {
-    return impl_->GetAnyDataOptional(name);
+const utils::AnyStorage<StorageContext>& RequestContext::GetStorageContext() const
+    noexcept USERVER_IMPL_LIFETIME_BOUND {
+    return impl_->GetHandlerData().storage_context;
 }
-
-void RequestContext::EraseAnyData(std::string_view name) noexcept { impl_->EraseAnyData(name); }
 
 void RequestContext::SetHandlerMetricsShard(std::string_view path, utils::statistics::LabelsSpan labels) {
-    impl_->GetInternalContext().SetHandlerMetricsShard(path, labels);
+    GetInternalContext().SetHandlerMetricsShard(path, labels);
 }
 
-impl::InternalRequestContext& RequestContext::GetInternalContext() noexcept { return impl_->GetInternalContext(); }
+logging::AccessTskvLogExtra& RequestContext::GetAccessTskvLogExtra() noexcept { return impl_->access_tskv_log_extra; }
+
+const logging::AccessTskvLogExtra& RequestContext::GetAccessTskvLogExtra() const noexcept {
+    return impl_->access_tskv_log_extra;
+}
+
+void RequestContext::ResetHandlerData(utils::impl::InternalTag) noexcept { impl_->handler_data.reset(); }
+
+impl::InternalRequestContext& RequestContext::GetInternalContext() noexcept {
+    return impl_->GetHandlerData().internal_context;
+}
 
 }  // namespace server::request
 

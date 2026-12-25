@@ -204,6 +204,11 @@ class multi;
 class share;
 class string_list;
 
+/// Check a name or value before passing a caller-supplied header to libcurl.
+constexpr bool IsValidHeaderPart(std::string_view value) noexcept {
+    return value.find_first_of(std::string_view{"\r\n\0", 3}) == std::string_view::npos;
+}
+
 class easy final : public std::enable_shared_from_this<easy> {
 public:
     using handler_type = std::function<void(std::error_code err)>;
@@ -312,6 +317,9 @@ public:
     /// @overload `set_url`
     /// @note Doesn't perform a move from `url_str`, if error occurs.
     void set_url(std::string&& url_str, std::error_code& ec);
+
+    void SetUrlUserinfoAllowed(bool allowed);
+    bool IsUrlUserinfoAllowed() const noexcept { return url_userinfo_allowed_; }
 
     const std::string& get_original_url() const;
     const url& get_easy_url() const;
@@ -429,10 +437,6 @@ public:
         std::error_code& ec,
         DuplicateHeaderAction duplicate_header_action
     );
-    void add_header(const char* header);
-    void add_header(const char* header, std::error_code& ec);
-    void add_header(const std::string& header);
-    void add_header(const std::string& header, std::error_code& ec);
     void set_headers(std::shared_ptr<string_list> headers);
     void set_headers(std::shared_ptr<string_list> headers, std::error_code& ec);
     std::optional<std::string_view> FindHeaderByName(std::string_view name) const;
@@ -449,7 +453,6 @@ public:
         EmptyHeaderAction empty_header_action = EmptyHeaderAction::kSend,
         DuplicateHeaderAction duplicate_header_action = DuplicateHeaderAction::kAdd
     );
-    void add_proxy_header(const char* header, std::error_code& ec);
     void add_http200_alias(const std::string& http200_alias);
     void add_http200_alias(const std::string& http200_alias, std::error_code& ec);
     void set_http200_aliases(std::shared_ptr<string_list> http200_aliases);
@@ -702,6 +705,10 @@ public:
     fs::blocking::FileDescriptor& extracted_socket() { return extracted_socket_; }
 
 private:
+    void add_header(const char* header, std::error_code& ec);
+
+    void add_proxy_header(const char* header, std::error_code& ec);
+
     static size_t header_function(void* ptr, size_t size, size_t nmemb, void* userdata);
 
     native::curl_socket_t open_tcp_socket(native::curl_sockaddr* address);
@@ -736,6 +743,7 @@ private:
     size_t request_counter_{0};
     size_t cancelled_request_max_{0};
     bool multi_registered_{false};
+    bool url_userinfo_allowed_{false};
     std::string orig_url_str_;
     url url_;
     handler_type handler_;

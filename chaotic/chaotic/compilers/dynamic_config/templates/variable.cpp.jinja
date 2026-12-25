@@ -6,6 +6,7 @@
     #include <{{ file }}>
 {%- endfor %}
 
+{{ types_cpp }}
 namespace {{ namespace }} {
 
 USERVER_NAMESPACE::dynamic_config::SchemaHash {{ name.lower() }}::GetSchemaHash() {

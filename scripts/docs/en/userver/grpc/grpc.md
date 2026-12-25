@@ -80,6 +80,15 @@ On errors, exceptions from @ref userver/ugrpc/client/exceptions.hpp are thrown. 
 the entire stream interaction. You can catch exceptions for
 [specific gRPC error codes](https://grpc.github.io/grpc/core/md_doc_statuscodes.html) or all at once.
 
+If a unary request cannot be serialized, the call throws @ref ugrpc::client::RpcSerializationError before sending
+the request. Userver does not retry this local failure. Previously, the serializer's failure status was reported as
+@ref ugrpc::client::ErrorWithStatus, typically @ref ugrpc::client::InternalError. Code that handles serialization
+failures must catch @ref ugrpc::client::RpcSerializationError explicitly or use the common
+@ref ugrpc::client::RpcError base class.
+
+For unary RPCs, access @ref ugrpc::client::CallContext::GetClientContext and response metadata only after the call
+completes successfully or with @ref ugrpc::client::ErrorWithStatus.
+
 ### Working with metadata
 
 gRPC metadata allows you to send additional information along with requests and responses. Metadata consists of
@@ -193,6 +202,82 @@ To register your service:
 * Call @ref ugrpc::server::ServiceComponentBase::RegisterService in the component's constructor
 * Don't forget to register your service component.
 
+### Callback API
+
+Server services use completion queues by default. Set `grpc-server.use-callback-api`
+to `true` to select the gRPC callback/reactor API.
+
+The corresponding C++ option is `ugrpc::server::ServerConfig::use_callback_api`.
+Both backends support typed and generic services. User handlers and middlewares run
+in userver coroutine tasks in either mode.
+
+With completion queues, `grpc-server.completion-queue-count` configures the server
+queues that clients can also use. With the callback API and registered services,
+clients have their own queues, configured through `grpc-client-common.completion-queue-count`.
+An empty callback server still creates fallback completion queues.
+
+### userver EventEngine
+
+@warning This backend is experimental and available only in Linux builds using `ya.make`.
+
+With the callback API, a server can run gRPC's socket I/O and timers on a userver task processor
+instead of gRPC's own threads. This backend is disabled by default.
+Set both `grpc-server.use-callback-api` and `grpc-server.event-engine.enabled` to `true`
+to enable it for a particular server.
+
+The corresponding C++ option is `ugrpc::server::ServerConfig::event_engine`.
+The engine cannot be switched at runtime.
+It is not available in CMake builds yet: there the server refuses to start with the engine enabled.
+
+By default the engine runs on the task processor that constructs the server. For the component that is
+`components_manager.default_task_processor`, which is `main-task-processor` unless configured otherwise.
+If the service handlers run on another task processor, set `grpc-server.event-engine.task-processor` to
+its name. That option has no effect unless the engine is enabled.
+
+Enabling the engine for one server changes gRPC settings for the whole process:
+
+* all gRPC servers of the process accept connections through EventEngine listeners;
+  servers without the userver engine use gRPC's own EventEngine;
+* gRPC no longer starts its own threads for callback completion queues and for client backup polling.
+  Clients that poll their completion queues, including userver gRPC clients, keep working.
+  Clients that rely on gRPC's own polling threads, for example the ones built on the gRPC callback API,
+  may stop making progress.
+
+These settings can only be applied before gRPC is first used in the process:
+
+* the first server with the engine enabled must be constructed before anything else in the process uses gRPC.
+  If gRPC has already been used, the server refuses to start; using gRPC concurrently with that construction
+  is a data race. A component that uses gRPC directly should depend on `grpc-server`, for example by
+  calling `context.FindComponentOptional<components::RawComponentBase>("grpc-server")` before creating
+  gRPC objects;
+* the `GRPC_POLL_STRATEGY` environment variable must be unset or select `epoll1`, and `GRPC_EXPERIMENTS`
+  must not disable the `event_engine_listener` experiment or enable `event_engine_client` and `event_engine_dns`.
+
+### Protobuf arenas
+
+Set `use-protobuf-arena` to `true` on a gRPC service component to enable an arena
+per typed RPC. Set `grpc-server.service-defaults.use-protobuf-arena` to configure
+the default for all services; individual services can override it in either direction.
+It is disabled by default and supported by both server backends. Generic RPCs are unaffected.
+
+@ref ugrpc::server::CallContextBase::GetArena returns the call arena, or an empty
+reference when unavailable. Initial unary and server-streaming requests use this
+arena. Allocate a response with @ref protobuf::CreateArenaMessage, fill it, and
+return it using @ref ugrpc::server::Result::BorrowArenaResponse or
+@ref ugrpc::server::StreamingResult::BorrowArenaResponse. The arena must outlive
+serialization and middleware finish hooks. The ordinary result constructors own
+the response, including when it was allocated on a handler-local arena.
+
+Proto-struct final responses use the call arena automatically. Streaming
+@ref grpc_proto_structs::server::Reader::Read,
+@ref grpc_proto_structs::server::Writer::Write, and
+@ref grpc_proto_structs::server::Writer::WriteCopy use a temporary local arena for
+each operation. Its allocations are released when the operation completes.
+
+Handlers and middleware can share ownership through
+@ref ugrpc::server::CallContextBase::GetArenaSharedPtr. Keep the returned shared
+pointer alive to retain arena messages beyond the call's lifetime.
+
 ### Service method handling
 
 Each method receives:
@@ -228,7 +313,8 @@ components_manager:
 
 SSL has to be disabled in tests, because it
 requires the server to have a public domain name, which it does not in tests.
-In testsuite, SSL in gRPC server can be disabled manually using @ref SERVICE_CONFIG_HOOKS "config hooks".
+In testsuite, SSL in gRPC server can be disabled manually using
+@ref SERVICE_CONFIG_HOOKS "service config patches".
 
 
 ### Custom server credentials
@@ -251,6 +337,14 @@ By default, gRPC server uses `grpc::InsecureServerCredentials`. To pass a custom
 Main page: @ref scripts/docs/en/userver/grpc/server_middlewares.md.
 
 Use ugrpc::server::MiddlewareBase to implement new middlewares.
+
+For an uninterrupted handler, completion queues classify the RPC as finished when the final completion
+event has `ok=true`. The callback backend samples `IsCancelled()` immediately after the
+`Finish`/`WriteAndFinish` call returns. These calls initiate completion without waiting for `OnDone`.
+If cancellation is observed, the RPC is classified as interrupted, and `OnCallFinish` and `PostCallFinish`
+receive `std::nullopt`. Otherwise, the RPC is accounted with its final gRPC status, including error
+statuses. Cancellation concurrent with or after this snapshot may still leave the RPC classified as
+finished. Neither backend guarantees delivery of the final status to the client.
 
 #### List of standard server middlewares:
 
@@ -295,7 +389,8 @@ Config example:
 
 ## gRPC Logs
 
-Each gRPC call generates a span ( `tracing::Span` ) containing tags which are inherited by all child logs.
+When the RPC processing task starts, it creates a span (@ref tracing::Span)
+whose tags are inherited by all child logs.
 
 Additionally, if logging is activated, a separate log is generated for every gRPC request-response in `grpc-server-logging` and `grpc-client-logging` middlewares.
 
@@ -347,6 +442,12 @@ message Creds {
   string secret_code = 3 [debug_redact = true];
 }
 ```
+
+If a `google.protobuf.Any` cannot be expanded, the log keeps the other fields and does not write the raw `value`
+bytes: until the payload is parsed, `debug_redact` cannot be applied to them. An unknown type is written as
+`{"@type":"<type_url>","@error":"unresolved_any_type"}`, and a known type whose payload fails to parse as
+`{"@type":"<type_url>","@error":"invalid_payload"}`. This is a diagnostic representation for logs, not standard
+ProtoJSON. Link the payload type into the binary to see its fields.
 
 ### grpc-core logs
 

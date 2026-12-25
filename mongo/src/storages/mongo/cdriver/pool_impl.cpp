@@ -1,7 +1,11 @@
 #include <storages/mongo/cdriver/pool_impl.hpp>
 
+#include <algorithm>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include <bson/bson.h>
 #include <fmt/chrono.h>
@@ -11,14 +15,18 @@
 #include <userver/clients/dns/resolver.hpp>
 #include <userver/engine/sleep.hpp>
 #include <userver/formats/bson.hpp>
+#include <userver/formats/json/inline.hpp>
+#include <userver/formats/json/value.hpp>
 #include <userver/logging/log.hpp>
 #include <userver/server/request/task_inherited_data.hpp>
 #include <userver/testsuite/testpoint.hpp>
 #include <userver/tracing/span.hpp>
 #include <userver/tracing/tags.hpp>
 #include <userver/utils/assert.hpp>
+#include <userver/utils/datetime_light.hpp>
 #include <userver/utils/fast_scope_guard.hpp>
 #include <userver/utils/impl/userver_experiments.hpp>
+#include <userver/utils/rand.hpp>
 #include <userver/utils/traceful_exception.hpp>
 
 #include <storages/mongo/cdriver/async_stream.hpp>
@@ -47,6 +55,21 @@ using RealMilliseconds = std::chrono::duration<double, std::milli>;
 
 const std::string kMaintenanceTaskName = "mongo_maintenance";
 constexpr size_t kIdleConnectionDropRate = 1;
+
+double GenerateConnectionLifetimeFactor() {
+    auto factor = utils::RandRange(0.5, 1.0);
+    TESTPOINT_CALLBACK(
+        "mongo-connection-lifetime",
+        formats::json::MakeObject("factor", factor),
+        [&factor](const formats::json::Value& data) { factor = data["factor"].As<double>(); }
+    );
+    return factor;
+}
+
+std::size_t LiveConnectionLimit(std::size_t max_size) {
+    // Allow one replacement generation while retired connections are closing.
+    return max_size + std::min(max_size, std::numeric_limits<std::size_t>::max() - max_size);
+}
 
 int32_t CheckedDurationMs(const std::chrono::milliseconds& timeout, const char* name) {
     auto timeout_ms = timeout.count();
@@ -153,16 +176,6 @@ UriPtr MakeUri(const std::string& pool_id, const std::string& uri_string, const 
     return uri;
 }
 
-mongoc_ssl_opt_t MakeSslOpt(const mongoc_uri_t* uri) {
-    mongoc_ssl_opt_t ssl_opt = *mongoc_ssl_opt_get_default();
-    ssl_opt.pem_file = mongoc_uri_get_option_as_utf8(uri, MONGOC_URI_TLSCERTIFICATEKEYFILE, nullptr);
-    ssl_opt.pem_pwd = mongoc_uri_get_option_as_utf8(uri, MONGOC_URI_TLSCERTIFICATEKEYFILEPASSWORD, nullptr);
-    ssl_opt.ca_file = mongoc_uri_get_option_as_utf8(uri, MONGOC_URI_TLSCAFILE, nullptr);
-    ssl_opt.weak_cert_validation = mongoc_uri_get_option_as_bool(uri, MONGOC_URI_TLSALLOWINVALIDCERTIFICATES, false);
-    ssl_opt.allow_invalid_hostname = mongoc_uri_get_option_as_bool(uri, MONGOC_URI_TLSALLOWINVALIDHOSTNAMES, false);
-    return ssl_opt;
-}
-
 std::string MakeQueueDeadlineMessage(std::optional<engine::Deadline::Duration> inherited_timeout) {
     if (!inherited_timeout) {
         return {};
@@ -243,6 +256,22 @@ void HeartbeatFailed(const mongoc_apm_server_heartbeat_failed_t* event) {
     HeartbeatFinished(stats);
 }
 
+bool HasReadableServer(const mongoc_topology_description_t* td, mongoc_read_prefs_t* prefs) {
+#if MONGOC_CHECK_VERSION(1, 17, 0)
+    return mongoc_topology_description_has_readable_server(td, prefs);
+#else
+    return mongoc_topology_description_has_readable_server(const_cast<mongoc_topology_description_t*>(td), prefs);
+#endif
+}
+
+bool HasWritableServer(const mongoc_topology_description_t* td) {
+#if MONGOC_CHECK_VERSION(1, 17, 0)
+    return mongoc_topology_description_has_writable_server(td);
+#else
+    return mongoc_topology_description_has_writable_server(const_cast<mongoc_topology_description_t*>(td));
+#endif
+}
+
 std::string CreateTopologyChangeMessage(const mongoc_apm_topology_changed_t* event) {
     const mongoc_topology_description_t* prev_td = mongoc_apm_topology_changed_get_previous_description(event);
     const mongoc_topology_description_t* new_td = mongoc_apm_topology_changed_get_new_description(event);
@@ -289,21 +318,13 @@ std::string CreateTopologyChangeMessage(const mongoc_apm_topology_changed_t* eve
     mongoc_read_prefs_t* prefs = mongoc_read_prefs_new(MONGOC_READ_SECONDARY);
     const utils::FastScopeGuard prefs_guard{[&prefs]() noexcept { mongoc_read_prefs_destroy(prefs); }};
 
-#if MONGOC_CHECK_VERSION(1, 17, 0)
-    if (mongoc_topology_description_has_readable_server(new_td, prefs)) {
-#else
-    if (mongoc_topology_description_has_readable_server(const_cast<mongoc_topology_description_t*>(new_td), prefs)) {
-#endif
+    if (HasReadableServer(new_td, prefs)) {
         topology_msg.append("\nSecondary AVAILABLE\n");
     } else {
         topology_msg.append("\nSecondary UNAVAILABLE\n");
     }
 
-#if MONGOC_CHECK_VERSION(1, 17, 0)
-    if (mongoc_topology_description_has_writable_server(new_td)) {
-#else
-    if (mongoc_topology_description_has_writable_server(const_cast<mongoc_topology_description_t*>(new_td))) {
-#endif
+    if (HasWritableServer(new_td)) {
         topology_msg.append("Primary AVAILABLE");
     } else {
         topology_msg.append("Primary UNAVAILABLE");
@@ -329,6 +350,29 @@ void TopologyClosed(const mongoc_apm_topology_closed_t*) {
 
 }  // namespace
 
+CDriverPoolImpl::Connection::Connection(
+    ClientPtr client,
+    stats::ApmStats* apm_stats,
+    std::int64_t epoch,
+    engine::SemaphoreLock slot,
+    double lifetime_factor
+)
+    : slot_(std::move(slot)),
+      epoch_(epoch),
+      created_at_(utils::datetime::SteadyNow()),
+      lifetime_factor_(lifetime_factor),
+      client_(std::move(client))
+{
+    UASSERT(client_);
+    UASSERT(apm_stats);
+    stats_.apm_stats = apm_stats;
+}
+
+bool CDriverPoolImpl::Connection::IsExpired(std::chrono::seconds max_lifetime) const noexcept {
+    return max_lifetime != std::chrono::seconds::zero() &&
+           utils::datetime::SteadyNow() - created_at_ >= max_lifetime * lifetime_factor_;
+}
+
 CDriverPoolImpl::CDriverPoolImpl(
     utils::ResourceScopeStorage& scopes,
     std::string id,
@@ -339,13 +383,15 @@ CDriverPoolImpl::CDriverPoolImpl(
 )
     : PoolImpl(scopes, std::move(id), config, config_source),
       app_name_(config.app_name),
-      init_data_{dns_resolver, {}, {}},
+      init_data_{dns_resolver, {}},
       max_size_(config.pool_settings.max_size),
       idle_limit_(config.pool_settings.idle_limit),
+      max_connection_lifetime_(config.pool_settings.max_connection_lifetime.value_or(std::chrono::seconds::zero())),
       queue_timeout_(config.queue_timeout),
       size_(0),
       in_use_semaphore_(config.pool_settings.max_size),
       connecting_semaphore_(config.pool_settings.connecting_limit),
+      live_connections_semaphore_(LiveConnectionLimit(config.pool_settings.max_size)),
       pool_config_(config),
       // FP?: pointer magic in boost.lockfree
       // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
@@ -354,14 +400,6 @@ CDriverPoolImpl::CDriverPoolImpl(
     GlobalInitializer::LogInitWarningsOnce();
 
     SetConnectionString(uri_string);
-    auto uri = uri_.Read();
-    const char* uri_database = mongoc_uri_get_database(&**uri);
-    if (!uri_database) {
-        throw InvalidConfigException("MongoDB uri for pool '") << Id() << "' must include database name";
-    }
-    default_database_ = uri_database;
-
-    init_data_.ssl_opt = MakeSslOpt(&**uri);
 
     std::size_t i = 0;
     try {
@@ -369,7 +407,7 @@ CDriverPoolImpl::CDriverPoolImpl(
         LOG_INFO() << "Creating " << config.pool_settings.initial_size << " mongo connections";
         for (; i < config.pool_settings.initial_size; ++i) {
             engine::SemaphoreLock lock(in_use_semaphore_);
-            Push(Create());
+            Push(Create(engine::SemaphoreLock(live_connections_semaphore_)));
             lock.Release();
         }
     } catch (const std::exception& ex) {
@@ -394,6 +432,7 @@ CDriverPoolImpl::CDriverPoolImpl(
 CDriverPoolImpl::~CDriverPoolImpl() {
     const tracing::Span span("mongo_destroy");
     maintenance_task_.Stop();
+    close_tasks_.CancelAndWait();
 }
 
 size_t CDriverPoolImpl::InUseApprox() const {
@@ -414,17 +453,18 @@ const stats::ApmStats& CDriverPoolImpl::GetApmStats() const { return apm_stats_;
 
 void CDriverPoolImpl::SetMaxSize(size_t max_size) { max_size_ = max_size; }
 
-const std::string& CDriverPoolImpl::DefaultDatabaseName() const { return default_database_; }
-
 const std::optional<std::chrono::seconds>& CDriverPoolImpl::GetMaxReplicationLag() const {
     return pool_config_.max_replication_lag;
 }
 
 void CDriverPoolImpl::SetPoolSettings(const PoolSettings& pool_settings) {
+    max_connection_lifetime_ = pool_settings.max_connection_lifetime.value_or(std::chrono::seconds::zero());
     SetMaxSize(pool_settings.max_size);
     idle_limit_ = pool_settings.idle_limit;
     in_use_semaphore_.SetCapacity(pool_settings.max_size);
     connecting_semaphore_.SetCapacity(pool_settings.connecting_limit);
+    live_connections_semaphore_.SetCapacity(LiveConnectionLimit(pool_settings.max_size));
+    connection_available_.Send();
 }
 
 bool CDriverPoolImpl::IsBulkWriteSupported() const {
@@ -474,13 +514,17 @@ void CDriverPoolImpl::SetConnectionString(const std::string& connection_string) 
         // not changed
         return;
     }
+    auto uri = MakeUri(Id(), connection_string, pool_config_);
+    if (!mongoc_uri_get_database(uri.get())) {
+        throw InvalidConfigException("MongoDB uri for pool '") << Id() << "' must include database name";
+    }
     orig_connection_string_ = connection_string;
     bulk_write_support_.store(BulkWriteSupport::kUnknown, std::memory_order_relaxed);
     LOG_WARNING()
         << "New connection string for " << Id() << " found in secdist, all old sockets will be eventually closed";
 
     // sync: store uri_ before epoch_
-    uri_.Assign(MakeUri(Id(), connection_string, pool_config_));
+    uri_.Assign(std::move(uri));
     epoch_++;
 
     TESTPOINT("mongo-new-connection-string", {});
@@ -544,7 +588,6 @@ CDriverPoolImpl::ConnPtr CDriverPoolImpl::Pop() {
     auto conn = TryGetIdle();
     if (!conn) {
         const engine::SemaphoreLock connecting_lock(connecting_semaphore_, queue_deadline);
-        queue_sw.Stop();
 
         // retry getting idle connection after the wait
         conn = TryGetIdle();
@@ -555,8 +598,34 @@ CDriverPoolImpl::ConnPtr CDriverPoolImpl::Pop() {
                 ) << Id()
                   << "' has too many establishing connections. " << MakeQueueDeadlineMessage(inherited_timeout);
             }
-            conn = Create();
-            TESTPOINT("mongo-connection-created", {});
+            engine::SemaphoreLock slot(live_connections_semaphore_, std::defer_lock);
+            while (true) {
+                auto available = connection_available_.Subscribe();
+                conn = TryGetIdle();
+                if (conn || slot.TryLock()) {
+                    break;
+                }
+                TESTPOINT("mongo-waiting-for-connection", {});
+                const auto status = available.WaitUntil(queue_deadline);
+                if (status == engine::FutureStatus::kCancelled) {
+                    throw CancelledException("Cancelled while waiting for a Mongo connection");
+                }
+                if (status == engine::FutureStatus::kTimeout || queue_deadline.IsReached()) {
+                    ++GetStatistics().pool->overload;
+                    throw PoolOverloadException("Mongo pool '") << Id() << "' has too many connections still closing";
+                }
+            }
+            if (!conn) {
+                queue_sw.Stop();
+                try {
+                    conn = Create(std::move(slot));
+                } catch (...) {
+                    // Failed creation releases a slot too.
+                    connection_available_.Send();
+                    throw;
+                }
+                TESTPOINT("mongo-connection-created", {});
+            }
         }
     }
 
@@ -575,16 +644,15 @@ void CDriverPoolImpl::Push(ConnPtr conn) noexcept {
          */
         Drop(std::move(conn));
         UASSERT(!conn);
-    } else if (conn->GetEpoch() != epoch_) {
+    } else if (conn->GetEpoch() != epoch_ || conn->IsExpired(max_connection_lifetime_.load())) {
         Drop(std::move(conn));
         UASSERT(!conn);
     }
     if (conn && !queue_.enqueue(std::move(conn))) {
-        --size_;
-        ++GetStatistics().pool->closed;
+        Drop(std::move(conn));
     }
-
     in_use_semaphore_.unlock_shared();
+    connection_available_.Send();
 }
 
 void CDriverPoolImpl::Drop(ConnPtr conn) noexcept {
@@ -594,17 +662,34 @@ void CDriverPoolImpl::Drop(ConnPtr conn) noexcept {
 
     --size_;
     ++GetStatistics().pool->closed;
+    // mongoc_client_destroy may wait for endSessions. Do not block pool users.
+    auto close = [this, conn = std::move(conn)]() mutable {
+        conn.reset();
+        connection_available_.Send();
+    };
+    try {
+        TESTPOINT("mongo-before-close-task", {});
+        close_tasks_.CriticalAsyncDetach("mongo_close_connection", std::move(close));
+    } catch (...) {
+        // If launch failed before ownership transfer, close synchronously. Otherwise
+        // CriticalAsyncDetach has already cancelled and waited for the owning task.
+        close();
+    }
 }
 
 CDriverPoolImpl::ConnPtr CDriverPoolImpl::TryGetIdle() {
     ConnPtr conn{};
-    if (queue_.try_dequeue(conn)) {
-        return conn;
+    while (queue_.try_dequeue(conn)) {
+        if (conn->GetEpoch() == epoch_.load() && !conn->IsExpired(max_connection_lifetime_.load())) {
+            return conn;
+        }
+        Drop(std::move(conn));
     }
     return nullptr;
 }
 
-CDriverPoolImpl::ConnPtr CDriverPoolImpl::Create() {
+CDriverPoolImpl::ConnPtr CDriverPoolImpl::Create(engine::SemaphoreLock slot) {
+    UASSERT(slot);
     // "admin" is an internal mongodb database and always exists/accessible
     static const char* ping_database = "admin";
     static const auto kPingCommand = formats::bson::MakeDoc("ping", 1);
@@ -615,7 +700,9 @@ CDriverPoolImpl::ConnPtr CDriverPoolImpl::Create() {
     auto epoch = epoch_.load();  // sync: load epoch_ before uri_
     auto uri = uri_.Read();
 
-    ConnPtr conn = std::make_unique<Connection>(mongoc_client_new_from_uri(&**uri), &apm_stats_, epoch);
+    const auto lifetime_factor = GenerateConnectionLifetimeFactor();
+    auto client = ClientPtr{mongoc_client_new_from_uri(&**uri)};
+    auto conn = std::make_unique<Connection>(std::move(client), &apm_stats_, epoch, std::move(slot), lifetime_factor);
 
     // Set command monitoring events to get command durations.
     {
@@ -672,11 +759,43 @@ CDriverPoolImpl::ConnPtr CDriverPoolImpl::Create() {
 
 void CDriverPoolImpl::DoMaintenance() {
     LOG_DEBUG() << "Starting mongo pool '" << Id() << "' maintenance";
-    for (auto idle_drop_left = kIdleConnectionDropRate; idle_drop_left && size_.load() > idle_limit_; --idle_drop_left)
-    {
-        LOG_TRACE() << "Trying to drop idle connection";
-        Drop(TryGetIdle());
+    // Bound this scan by the initial size; size limits below use the current size.
+    const auto count = size_.load();
+    std::vector<std::pair<engine::SemaphoreLock, ConnPtr>> idle;
+    idle.reserve(count);
+    const auto enqueue = [&](ConnPtr conn) {
+        // On failure, moodycamel leaves ownership in conn.
+        if (!queue_.enqueue(std::move(conn))) {
+            Drop(std::move(conn));
+        }
+    };
+    // Hold surviving connections until the scan ends to avoid checking them twice.
+    for (std::size_t i = 0; i < count; ++i) {
+        engine::SemaphoreLock lock(in_use_semaphore_, std::try_to_lock);
+        ConnPtr conn;
+        if (!queue_.try_dequeue(conn)) {
+            break;
+        }
+        if (conn->GetEpoch() != epoch_.load() || conn->IsExpired(max_connection_lifetime_.load()) ||
+            size_.load() > MaxSize())
+        {
+            Drop(std::move(conn));
+        } else if (!lock) {
+            enqueue(std::move(conn));
+        } else {
+            idle.emplace_back(std::move(lock), std::move(conn));
+        }
     }
+    auto idle_drop_left = kIdleConnectionDropRate;
+    for (auto& [lock, conn] : idle) {
+        if (idle_drop_left && size_.load() > idle_limit_) {
+            --idle_drop_left;
+            Drop(std::move(conn));
+        } else {
+            enqueue(std::move(conn));
+        }
+    }
+    connection_available_.Send();
     LOG_DEBUG() << "Finished mongo pool '" << Id() << "' maintenance";
 }
 

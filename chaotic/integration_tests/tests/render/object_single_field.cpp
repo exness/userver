@@ -1,18 +1,43 @@
+#include <string_view>
+
+#include <userver/formats/json/parser/typed_parser.hpp>
+
+// Model a generic caller that only includes the universal parser API.
+namespace {
+
+template <typename T, typename Parser>
+T ParseWithUniversalApi(std::string_view input) {
+    return USERVER_NAMESPACE::formats::json::parser::ParseToType<T, Parser>(input);
+}
+
+}  // namespace
+
+#include <cstdint>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <variant>
+#include <vector>
+
 #include <userver/formats/json/inline.hpp>
 #include <userver/utest/assert_macros.hpp>
 
 #include <userver/chaotic/exception.hpp>
-#include <userver/chaotic/validators.hpp>
+#include <userver/chaotic/io/my/recursive_array_item.hpp>
+#include <userver/chaotic/oneof_with_discriminator.hpp>
 #include <userver/formats/json/serialize.hpp>
 #include <userver/formats/json/value_builder.hpp>
 #include <userver/formats/parse/to.hpp>
 #include <userver/formats/serialize/variant.hpp>
 #include <userver/formats/yaml/serialize.hpp>
 #include <userver/formats/yaml/value.hpp>
+#include <userver/utils/trivial_map.hpp>
 
 #include <schemas/object_default_additional_properties.hpp>
 #include <schemas/object_single_field.hpp>
 #include <schemas/object_single_field_sax_parsers.hpp>
+#include <schemas/recursion.hpp>
 
 #include "helper.hpp"
 
@@ -33,9 +58,184 @@ TEST(Simple, IntegerSax) {
     EXPECT_EQ(TestWriteToStream(obj), TestDomSerializer(obj));
 }
 
+TEST(Simple, SaxDefaultsOnlyMissingFields) {
+    for (const std::string input : {R"({"int3":1})", R"({"int3":1,"int":7})"}) {
+        const auto dom = formats::json::FromString(input).As<ns::SimpleObject>();
+        const auto sax = CallSaxParser<ns::SimpleObject>(input);
+        EXPECT_EQ(sax, dom);
+    }
+}
+
+TEST(Simple, StreamDeclaredFieldOverridesTypedExtra) {
+    ns::ObjectWithAdditionalPropertiesInt value;
+    value.one = 7;
+    value.extra = {{"one", 2}, {"another", 3}};
+    EXPECT_EQ(TestWriteToStream(value), TestDomSerializer(value));
+    EXPECT_EQ(TestToJsonString(value), TestDomSerializer(value));
+}
+
+TEST(Simple, StreamDeclaredFieldOverridesJsonExtra) {
+    ns::ObjectWithAdditionalPropertiesTrue value;
+    value.one = 7;
+    value.extra = formats::json::MakeObject("one", 2, "another", 3);
+    EXPECT_EQ(TestWriteToStream(value), TestDomSerializer(value));
+    EXPECT_EQ(TestToJsonString(value), TestDomSerializer(value));
+}
+
 TEST(Simple, DefaultFieldValue) {
     const ns::SimpleObject obj;
     EXPECT_EQ(obj.int_, 1);
+}
+
+TEST(Simple, DefaultArrays) {
+    const ns::ObjectWithDefaultArrays defaults;
+    EXPECT_EQ(defaults.numbers, (std::vector{1, 2}));
+    EXPECT_TRUE(defaults.empty.empty());
+    EXPECT_EQ(defaults.text, (std::vector<std::string>{"a\"b", "c\\d", "café"}));
+    EXPECT_EQ(defaults.labels, (std::set<std::string>{"a", "b"}));
+    EXPECT_EQ(
+        defaults.limits,
+        (std::vector{std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()})
+    );
+    EXPECT_EQ(defaults.nested, (std::vector<std::vector<int>>{{3, 4}, {5}}));
+    ASSERT_EQ(defaults.records.size(), 2);
+    EXPECT_EQ(defaults.records[0].name, "first");
+    EXPECT_TRUE(defaults.records[0].enabled);
+    EXPECT_EQ(defaults.records[1].name, "second");
+    EXPECT_FALSE(defaults.records[1].enabled);
+
+    const auto dom = formats::json::MakeObject().As<ns::ObjectWithDefaultArrays>();
+    const auto sax = CallSaxParser<ns::ObjectWithDefaultArrays>("{}");
+    EXPECT_EQ(dom, defaults);
+    EXPECT_EQ(sax, defaults);
+}
+
+TEST(Simple, ExplicitArraysOverrideDefaults) {
+    const auto json = formats::json::MakeObject(
+        "numbers",
+        formats::json::MakeArray(9),
+        "GetFieldDefaultnumbers",
+        "present",
+        "empty",
+        formats::json::MakeArray("present"),
+        "nested",
+        formats::json::MakeArray(formats::json::MakeArray(8)),
+        "records",
+        formats::json::MakeArray(formats::json::MakeObject("name", "override"))
+    );
+    const auto dom = json.As<ns::ObjectWithDefaultArrays>();
+    const auto sax = CallSaxParser<ns::ObjectWithDefaultArrays>(ToString(json));
+    EXPECT_EQ(dom, sax);
+    EXPECT_EQ(dom.numbers, (std::vector{9}));
+    EXPECT_EQ(dom.GetFieldDefaultnumbers, "present");
+    EXPECT_EQ(dom.empty, (std::vector<std::string>{"present"}));
+    ASSERT_EQ(dom.records.size(), 1);
+    EXPECT_EQ(dom.records[0].name, "override");
+}
+
+TEST(Simple, ArrayDefaultsApplyIndependentlyToEachRecord) {
+    constexpr auto kInput = R"({"records":[{"name":"first","tags":[]},{"name":"second"}]})";
+    const auto dom = formats::json::FromString(kInput).As<ns::ObjectWithDefaultArrays>();
+    ASSERT_EQ(dom.records.size(), 2);
+    EXPECT_TRUE(dom.records[0].tags.s.empty());
+    EXPECT_EQ(dom.records[1].tags.s, std::vector<std::string>{"custom"});
+    EXPECT_EQ(CallSaxParser<ns::ObjectWithDefaultArrays>(kInput), dom);
+}
+
+TEST(Simple, ArrayDefaultsSurviveSerialization) {
+    const ns::ObjectWithDefaultArrays defaults;
+    const auto json = TestDomSerializer(defaults);
+    EXPECT_EQ(json["empty"], formats::json::MakeArray());
+    EXPECT_EQ(json["labels"], formats::json::MakeArray("a", "b"));
+    EXPECT_EQ(json["records"][0]["tags"], formats::json::MakeArray("custom"));
+    EXPECT_EQ(TestToJsonString(defaults), json);
+    EXPECT_EQ(TestWriteToStream(defaults), json);
+    EXPECT_EQ(json.As<ns::ObjectWithDefaultArrays>(), defaults);
+}
+
+TEST(Simple, NullArrayDoesNotUseDefault) {
+    using Object = ns::ObjectWithDefaultArrays;
+    const auto json = formats::json::MakeObject("numbers", nullptr);
+    EXPECT_THROW(json.As<Object>(), formats::json::TypeMismatchException);
+    EXPECT_THROW(CallSaxParser<Object>(ToString(json)), formats::json::parser::ParseError);
+}
+
+TEST(Simple, ExplicitArraySkipsDefaultConversion) {
+    using Object = ns::ObjectWithNestedArrayDefault;
+    constexpr auto kInput = R"({"nested":{"numbers":[3]}})";
+    const auto object = formats::json::FromString(kInput).As<Object>();
+    EXPECT_EQ(object.nested.numbers, (std::vector{my::RecursiveArrayItem{3}}));
+    EXPECT_EQ(CallSaxParser<Object>(kInput), object);
+    EXPECT_EQ((ParseWithUniversalApi<Object, chaotic::sax::Parser<Object>>(kInput)), object);
+    EXPECT_EQ(FromJsonString(kInput, formats::parse::To<Object>{}), object);
+
+    constexpr auto kMissing = R"({"nested":{}})";
+    UEXPECT_THROW_MSG(
+        formats::json::FromString(kMissing).As<Object>(),
+        chaotic::Error<formats::json::Value>,
+        "Error at path 'nested.numbers': negative array item"
+    );
+    UEXPECT_THROW_MSG(CallSaxParser<Object>(kMissing), formats::json::parser::ParseError, "negative array item");
+}
+
+TEST(Simple, DiscriminatorSkipsUnselectedArrayDefault) {
+    static constexpr chaotic::OneOfStringSettings
+        kSettings{"type", utils::TrivialSet([](auto selector) { return selector().Case("numbers").Case("raw"); })};
+    using Descriptor =
+        chaotic::OneOfWithDiscriminator<&kSettings, ns::ObjectWithConvertedArrayDefault, formats::json::Value>;
+    using Result = chaotic::TypeOfDescriptor<Descriptor>;
+    using Parser = chaotic::sax::Parser<Descriptor>;
+
+    const auto json = formats::json::MakeObject("type", "raw");
+    EXPECT_EQ(std::get<1>(json.As<Descriptor>()), json);
+    const auto sax = ParseWithUniversalApi<Result, Parser>(ToString(json));
+    EXPECT_EQ(std::get<1>(sax), json);
+}
+
+TEST(Simple, DefaultDictSerializationSkipsSchemaDefault) {
+    utils::DefaultDict<std::vector<my::RecursiveArrayItem>> dict;
+    dict.SetDefault({my::RecursiveArrayItem{3}});
+    dict.Set("other", {my::RecursiveArrayItem{5}});
+    const auto value = chaotic::ConvertTo<ns::DefaultDictWithArrayDefault>(dict);
+    EXPECT_EQ(TestDomSerializer(value), formats::json::FromString(R"({"__default__":[3],"other":[5]})"));
+}
+
+TEST(Simple, ArrayDefaultErrorUsesYamlException) {
+    using Object = ns::ObjectWithConvertedArrayDefault;
+    for (const auto* input : {"{}", "numbers: [-1]"}) {
+        UEXPECT_THROW_MSG(
+            formats::yaml::FromString(input).As<Object>(),
+            formats::yaml::Exception,
+            "negative array item"
+        );
+    }
+}
+
+TEST(Simple, RecursiveArrayDefault) {
+    const ns::RecursiveObject object;
+    ASSERT_EQ(object.next.size(), 1);
+    EXPECT_TRUE(object.next.front().next.empty());
+    EXPECT_EQ(formats::json::MakeObject().As<ns::RecursiveObject>(), object);
+}
+
+TEST(Simple, ArrayDefaultWithElementConvertibleFromArray) {
+    const ns::ObjectWithRecursiveArrayItems object;
+    EXPECT_EQ(object.numbers, (std::vector{my::RecursiveArrayItem{1}, my::RecursiveArrayItem{2}}));
+}
+
+TEST(Simple, DefaultArrayRefs) {
+    const ns::ObjectWithDefaultArrayRefs defaults;
+    EXPECT_EQ(defaults.numbers, (std::vector{1, 2}));
+    EXPECT_EQ(*defaults.indirect, defaults.numbers);
+    EXPECT_EQ(formats::json::MakeObject().As<ns::ObjectWithDefaultArrayRefs>(), defaults);
+    EXPECT_EQ(CallSaxParser<ns::ObjectWithDefaultArrayRefs>("{}"), defaults);
+
+    const auto json =
+        formats::json::MakeObject("numbers", formats::json::MakeArray(9), "indirect", formats::json::MakeArray());
+    const auto dom = json.As<ns::ObjectWithDefaultArrayRefs>();
+    EXPECT_EQ(dom.numbers, (std::vector{9}));
+    EXPECT_TRUE(dom.indirect->empty());
+    EXPECT_EQ(CallSaxParser<ns::ObjectWithDefaultArrayRefs>(ToString(json)), dom);
 }
 
 TEST(Simple, IntegerMinimum) {
@@ -408,6 +608,25 @@ TEST(Simple, RequiredNullableMissing) {
     EXPECT_EQ(TestToJsonString(obj), json);
 
     EXPECT_EQ(TestDomSerializer(obj), json);
+}
+
+TEST(Simple, ScalarExtrasOverwriteKnownMember) {
+    ns::ObjectWithAdditionalPropertiesTrue input;
+    input.one = 42;
+    input.extra = formats::json::MakeObject("one", "old");
+    const auto result = TestDomSerializer(input);
+    EXPECT_EQ(result.GetSize(), 1);
+    EXPECT_EQ(result["one"].As<int>(), 42);
+}
+
+TEST(Simple, TypedScalarExtrasOverwriteKnownMember) {
+    ns::ObjectWithAdditionalPropertiesInt input;
+    input.one = 7;
+    input.extra = {{"one", 42}, {"other", 43}};
+    const auto result = TestDomSerializer(input);
+    EXPECT_EQ(result.GetSize(), 2);
+    EXPECT_EQ(result["one"].As<int>(), 7);
+    EXPECT_EQ(result["other"].As<int>(), 43);
 }
 
 USERVER_NAMESPACE_END

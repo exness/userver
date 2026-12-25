@@ -15,15 +15,10 @@
 #include <userver/http/header_map.hpp>
 #include <userver/server/http/http_response_cookie.hpp>
 #include <userver/utils/impl/projecting_view.hpp>
+#include <userver/utils/optional_ref.hpp>
 #include <userver/utils/str_icase.hpp>
 
 #include "http_status.hpp"
-
-// TODO remove extra include.
-#include <userver/compiler/impl/lifetime.hpp>
-#include <userver/concurrent/queue.hpp>
-#include <userver/concurrent/striped_counter.hpp>
-#include <userver/utils/fast_pimpl.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -116,6 +111,16 @@ public:
     /// were already sent for stream'ed response and the new status was not set.
     bool SetStatus(HttpStatus status) noexcept;
 
+    /// @brief Set the throttle reason in tracing and try to set the response headers.
+    /// The `X-YaTaxi-Ratelimited-By` header is controlled by the server's
+    /// `allow-set-response-ratelimited-by` static option and is disabled by default.
+    /// Set the option to true to enable the header. The option does not affect
+    /// the `X-YaTaxi-Ratelimit-Reason` header.
+    /// Header updates follow the restrictions of @ref server::http::HttpResponse::SetHeader.
+    /// After headers are committed, they remain unchanged, but the current span,
+    /// if any, is still tagged with the throttle reason.
+    void SetThrottleReason(std::string log_reason, std::string http_header_reason);
+
     /// @brief Remove all headers from response, except system headers.
     /// @returns true if the headers were cleared. Returns false if headers
     /// were already sent for stream'ed response and the headers were not cleared.
@@ -141,6 +146,16 @@ public:
     const std::string& GetHeader(std::string_view header_name) const;
     /// @overload
     const std::string& GetHeader(const USERVER_NAMESPACE::http::headers::PredefinedHeader& header_name) const;
+
+    /// @return A reference to the header with case insensitive name header_name,
+    /// or an empty OptionalRef if no such header. A present empty value is preserved.
+    /// @note Header modifications may invalidate the reference.
+    utils::OptionalRef<const std::string> TryGetHeader(std::string_view header_name) const;
+
+    /// @overload
+    utils::OptionalRef<const std::string> TryGetHeader(
+        const USERVER_NAMESPACE::http::headers::PredefinedHeader& header_name
+    ) const;
 
     /// @return true if header with case insensitive name header_name exists,
     /// false otherwise.
@@ -197,10 +212,10 @@ private:
     std::size_t bytes_sent_ = 0;
     bool is_sent_ = false;
 
-    const bool is_final_;
+    bool is_final_;
     bool is_head_request_;
-    const std::uint8_t http_major_;
-    const std::uint8_t http_minor_;
+    std::uint8_t http_major_;
+    std::uint8_t http_minor_;
     HttpStatus status_ = HttpStatus::kOk;
     HeadersMap system_headers_;
     HeadersMap user_headers_;
@@ -208,9 +223,12 @@ private:
 
     bool is_stream_body_{false};
     bool system_headers_ended_ = false;
+    bool allow_set_response_ratelimited_by_ = false;
     engine::SingleConsumerEvent headers_end_{engine::SingleConsumerEvent::NoAutoReset()};
 };
 
+/// @brief Compatibility wrapper for @ref server::http::HttpResponse::SetThrottleReason.
+[[deprecated("Use HttpResponse::SetThrottleReason instead")]]
 void SetThrottleReason(http::HttpResponse& http_response, std::string log_reason, std::string http_header_reason);
 
 }  // namespace server::http

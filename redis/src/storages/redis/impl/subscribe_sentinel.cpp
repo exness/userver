@@ -1,201 +1,170 @@
-#include "subscribe_sentinel.hpp"
+#include <storages/redis/impl/sentinel.hpp>
 
 #include <memory>
+#include <utility>
 
-#include <userver/logging/log.hpp>
-#include <userver/testsuite/testsuite_support.hpp>
 #include <userver/utils/assert.hpp>
-#include <userver/utils/impl/userver_experiments.hpp>
 
 #include <storages/redis/impl/cluster_subscription_storage.hpp>
+#include <storages/redis/impl/cluster_topology.hpp>
+#include <storages/redis/impl/sentinel_impl.hpp>
+#include <storages/redis/impl/subscription_load_monitor.hpp>
+#include <storages/redis/impl/subscription_storage.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
 namespace storages::redis::impl {
 
-namespace {
-
-constexpr std::size_t kSubscriptionDatabaseIndex = 0;
-
-std::unique_ptr<SubscriptionStorageBase> CreateSubscriptionStorage(
-    const engine::ev::ThreadControl& thread_control,
-    const std::vector<std::string>& shards,
-    bool is_cluster_mode
-) {
-    const auto shards_count = shards.size();
-    auto shard_names = std::make_shared<const std::vector<std::string>>(shards);
-    if (is_cluster_mode) {
-        return std::make_unique<ClusterSubscriptionStorage>(thread_control, shards_count);
-    }
-
-    return std::make_unique<SubscriptionStorage>(thread_control, shards_count, is_cluster_mode, std::move(shard_names));
-}
-
-}  // namespace
-
-SubscribeSentinel::SubscribeSentinel(
-    const std::shared_ptr<ThreadPools>& thread_pools,
-    const std::vector<std::string>& shards,
-    const std::vector<ConnectionInfo>& conns,
-    std::string shard_group_name,
-    dynamic_config::Source dynamic_config_source,
-    const Credentials& credentials,
-    ConnectionSecurity connection_security,
-    const testsuite::RedisControl& testsuite_redis_control,
-    std::size_t database_index,
-    SubscribeSentinelStaticConfig creation_config
-)
-    : Sentinel(
-          thread_pools,
-          shards,
-          conns,
-          std::move(shard_group_name),
-          credentials,
-          connection_security,
-          dynamic_config_source,
-          SentinelStaticConfig{
-              std::move(creation_config.client_name),
-              std::move(creation_config.key_shard_factory),
-              std::move(creation_config.command_control),
-              creation_config.topology_update_method,
-              creation_config.required_mode,
-              creation_config.max_failed_shards,
-              creation_config.max_failed_shards_percent
-          },
-          testsuite_redis_control,
-          database_index
-      ),
-      per_channel_stats_enabled_(creation_config.per_channel_stats_enabled)
-{
-    storage_ = CreateSubscriptionStorage(GetSentinelThreadControl(), shards, IsInClusterMode());
-    InitStorage();
-}
-
-SubscribeSentinel::~SubscribeSentinel() {
-    storage_->Stop();
-    Stop();
-}
-
-std::shared_ptr<SubscribeSentinel> SubscribeSentinel::Create(
-    const std::shared_ptr<ThreadPools>& thread_pools,
-    const secdist::RedisSettings& settings,
-    std::string shard_group_name,
-    dynamic_config::Source dynamic_config_source,
-    const SubscribeSentinelStaticConfig& creation_config,
-    const testsuite::RedisControl& testsuite_redis_control
-) {
-    const auto& username = settings.username;
-    const auto& password = settings.password;
-    const auto& sentinel_username = settings.sentinel_username;
-    const auto& sentinel_password = settings.sentinel_password;
-
-    const std::vector<std::string>& shards = settings.shards;
-    LOG_DEBUG() << "shards.size() = " << shards.size();
-    for (const std::string& shard : shards) {
-        LOG_DEBUG() << "shard:  name = " << shard;
-    }
-
-    const auto is_cluster_mode = creation_config.key_shard_factory.IsClusterStrategy();
-    std::vector<ConnectionInfo> conns;
-    conns.reserve(settings.sentinels.size());
-    LOG_DEBUG() << "sentinels.size() = " << settings.sentinels.size();
-    for (const auto& sentinel : settings.sentinels) {
-        LOG_DEBUG() << "sentinel:  host = " << sentinel.host << "  port = " << sentinel.port;
-        // CLUSTER SLOTS works after auth only. Masters and slaves used instead of
-        // sentinels in cluster mode.
-        conns.emplace_back(
-            sentinel.host,
-            sentinel.port,
-            (is_cluster_mode ? Credentials{username, password} : Credentials{sentinel_username, sentinel_password}),
-            false,
-            settings.secure_connection
+void Sentinel::InitSubscriptionStorage(const std::vector<std::string>& shards) {
+    if (IsInClusterMode()) {
+        const bool balance_by_load = impl_->BalancesSubscriptionsByLoad();
+        ClusterSubscriptionStorage::TopologyProvider topology;
+        if (balance_by_load) {
+            topology = [this] { return impl_->GetTopology(); };
+        }
+        auto storage = std::make_unique<ClusterSubscriptionStorage>(
+            GetSentinelThreadControl(),
+            shards.size(),
+            std::move(topology),
+            SubscriptionRecoverySettings{.slot_recovery_delay = subscription_balancing_settings_.rebalance_interval}
         );
+        if (balance_by_load) {
+            load_balanced_storage_ = storage.get();
+        }
+        subscription_storage_ = std::move(storage);
+    } else {
+        subscription_storage_ = std::make_unique<SubscriptionStorage>(GetSentinelThreadControl(), shards);
     }
-    LOG_DEBUG() << "redis command_control: " << creation_config.command_control.ToString();
-
-    if (settings.database_index != kSubscriptionDatabaseIndex) {
-        LOG_WARNING()
-            << "`database index` has no effect on susbscriptions. Publishing on database " << settings.database_index
-            << " will be heard by a subscribers on all other databases.";
-    }
-
-    auto subscribe_sentinel = std::make_shared<SubscribeSentinel>(
-        thread_pools,
-        shards,
-        conns,
-        std::move(shard_group_name),
-        dynamic_config_source,
-        Credentials{username, password},
-        settings.secure_connection,
-        testsuite_redis_control,
-        kSubscriptionDatabaseIndex,
-        creation_config
-    );
-    subscribe_sentinel->Start();
-    return subscribe_sentinel;
+    subscription_storage_->SetCommandControl(GetSubscriptionCommandControl({}));
+    subscription_storage_->SetUnsubscribeCallback([this](size_t shard, CommandPtr cmd) {
+        AsyncCommand(cmd, false, shard);
+    });
+    subscription_storage_->SetSubscribeCallback([this](size_t shard, CommandPtr cmd) {
+        AsyncCommand(cmd, false, shard);
+    });
+    subscription_storage_->SetShardedUnsubscribeCallback([this](const std::string& channel, CommandPtr cmd) {
+        AsyncCommand(cmd, channel, false);
+    });
+    subscription_storage_->SetShardedSubscribeCallback([this](const std::string& channel, CommandPtr cmd) {
+        AsyncCommand(cmd, channel, false);
+    });
 }
 
-SubscriptionToken SubscribeSentinel::Subscribe(
+CommandControl Sentinel::GetSubscriptionCommandControl(const CommandControl& cc) const {
+    const auto defaults = subscriber_default_command_control_.Read();
+    return secdist_default_subscription_command_control_.MergeWith(*defaults)
+        .MergeWith(cc)
+        .MergeWith(testsuite_redis_control_);
+}
+
+CommandControl Sentinel::GetChannelSubscriptionControl(const CommandControl& overrides) const {
+    auto control = GetSubscriptionCommandControl(overrides);
+    // Registration can succeed long before an outstanding UNSUBSCRIBE allows the next send.
+    CheckForcedShard(control);
+    if (load_balanced_storage_) {
+        // Resolve an inherited master role at migration time, together with the target node.
+        control.force_request_to_master = overrides.force_request_to_master;
+    }
+    return control;
+}
+
+SubscriptionToken Sentinel::Subscribe(
     const std::string& channel,
-    const Sentinel::UserMessageCallback& message_callback,
+    const UserMessageCallback& callback,
     CommandControl control
 ) {
-    auto token = storage_->Subscribe(channel, message_callback, GetCommandControl(control));
-    return token;
+    UINVARIANT(subscription_storage_, "Redis subscriptions are not enabled");
+    return subscription_storage_->Subscribe(channel, callback, GetChannelSubscriptionControl(control));
 }
 
-SubscriptionToken SubscribeSentinel::Psubscribe(
+SubscriptionToken Sentinel::Psubscribe(
     const std::string& pattern,
-    const Sentinel::UserPmessageCallback& message_callback,
+    const UserPmessageCallback& callback,
     CommandControl control
 ) {
-    auto token = storage_->Psubscribe(pattern, message_callback, GetCommandControl(control));
-    return token;
+    UINVARIANT(subscription_storage_, "Redis subscriptions are not enabled");
+    return subscription_storage_->Psubscribe(pattern, callback, GetChannelSubscriptionControl(control));
 }
 
-SubscriptionToken SubscribeSentinel::Ssubscribe(
+SubscriptionToken Sentinel::Ssubscribe(
     const std::string& channel,
-    const Sentinel::UserMessageCallback& message_callback,
+    const UserMessageCallback& callback,
     CommandControl control
 ) {
-    return storage_->Ssubscribe(channel, message_callback, GetCommandControl(control));
+    UINVARIANT(subscription_storage_, "Redis subscriptions are not enabled");
+    return subscription_storage_->Ssubscribe(channel, callback, GetChannelSubscriptionControl(control));
 }
 
-PubsubClusterStatistics SubscribeSentinel::GetSubscriberStatistics(const PubsubMetricsSettings& settings) const {
-    auto raw = storage_->GetStatistics();
-
+PubsubClusterStatistics Sentinel::GetSubscriberStatistics(const PubsubMetricsSettings& settings) const {
+    auto raw = subscription_storage_->GetStatistics();
     PubsubClusterStatistics result(settings, per_channel_stats_enabled_);
+    const auto level = subscription_balancing_settings_.metrics_level;
+    if (raw.balancing && level != SubscriptionBalancingMetricsLevel::kOff) {
+        result.completed_load_migrations = raw.balancing->completed;
+        if (level == SubscriptionBalancingMetricsLevel::kFull) {
+            result.balancing_details = raw.balancing;
+        }
+    }
+    if (load_monitor_ && level == SubscriptionBalancingMetricsLevel::kFull) {
+        result.load = load_monitor_->GetStatistics();
+    }
     for (auto& shard : raw.by_shard) {
         result.by_shard.emplace(shard.shard_name, std::move(shard));
     }
     return result;
 }
 
-void SubscribeSentinel::RebalanceSubscriptions(size_t shard_idx) {
-    const auto with_master = IsInClusterMode() || GetCommandControl({}).allow_reads_from_master.value_or(false);
-    auto server_weights = GetAvailableServersWeighted(shard_idx, with_master);
-    storage_->RequestRebalance(shard_idx, std::move(server_weights));
+void Sentinel::SetSubscriberDefaultCommandControl(const CommandControl& cc) {
+    CheckForcedShard(cc);
+    subscriber_default_command_control_.Assign(cc);
+    subscription_storage_->SetCommandControl(GetSubscriptionCommandControl({}));
 }
 
-void SubscribeSentinel::SetConfigDefaultCommandControl(const std::shared_ptr<CommandControl>& cc) {
-    Sentinel::SetConfigDefaultCommandControl(cc);
-    storage_->SetCommandControl(GetCommandControl(*cc));
+void Sentinel::SetRebalanceMinInterval(std::chrono::milliseconds interval) {
+    subscription_storage_->SetRebalanceMinInterval(interval);
 }
 
-void SubscribeSentinel::SetRebalanceMinInterval(std::chrono::milliseconds interval) {
-    storage_->SetRebalanceMinInterval(interval);
+void Sentinel::NotifyInstancesChanged(size_t shard) {
+    if (!subscription_storage_) {
+        return;
+    }
+    if (load_balanced_storage_) {
+        load_balanced_storage_->RequestRecovery(shard);
+        return;
+    }
+    const auto cc = GetSubscriptionCommandControl({});
+    const auto with_master = IsInClusterMode() || cc.allow_reads_from_master.value_or(false);
+    subscription_storage_->RequestRebalance(shard, GetAvailableServersWeighted(shard, with_master, cc));
 }
 
-void SubscribeSentinel::InitStorage() {
-    storage_->SetCommandControl(GetCommandControl({}));
-    storage_->SetUnsubscribeCallback([this](size_t shard, CommandPtr cmd) { AsyncCommand(cmd, false, shard); });
-    storage_->SetSubscribeCallback([this](size_t shard, CommandPtr cmd) { AsyncCommand(cmd, false, shard); });
-    storage_->SetShardedUnsubscribeCallback([this](const std::string& channel, CommandPtr cmd) {
-        AsyncCommand(cmd, channel, false);
-    });
-    storage_->SetShardedSubscribeCallback([this](const std::string& channel, CommandPtr cmd) {
-        AsyncCommand(cmd, channel, false);
-    });
+void Sentinel::NotifyTopologyChanged(size_t shards_count) {
+    if (subscription_storage_) {
+        subscription_storage_->SetShardsCount(shards_count);
+        if (load_balanced_storage_) {
+            load_balanced_storage_->RequestRecovery();
+        }
+    }
+}
+
+void Sentinel::InitLoadMonitor() {
+    if (subscription_balancing_settings_.strategy == SubscriptionBalancingStrategy::kNone) {
+        return;
+    }
+    SubscriptionLoadMonitor::RebalanceCallback rebalance;
+    if (load_balanced_storage_ && subscription_balancing_settings_.NeedsBalancePlan()) {
+        rebalance = [this](const auto& loads, auto now) {
+            load_balanced_storage_->RebalanceByLoad(loads, subscription_balancing_settings_, now);
+        };
+    }
+    load_monitor_ = std::make_unique<SubscriptionLoadMonitor>(
+        GetSentinelThreadControl(),
+        subscription_balancing_settings_,
+        [this] {
+            const auto topology = impl_->GetTopology();
+            return topology->GetAvailableSubscriptionNodes();
+        },
+        std::move(rebalance)
+    );
 }
 
 }  // namespace storages::redis::impl

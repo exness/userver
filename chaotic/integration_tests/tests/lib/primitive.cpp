@@ -1,11 +1,15 @@
 #include <userver/utest/assert_macros.hpp>
 
 #include <userver/chaotic/primitive.hpp>
-#include <userver/chaotic/validators.hpp>
-#include <userver/chaotic/validators_pattern.hpp>
+#include <userver/chaotic/validators/max_length.hpp>
+#include <userver/chaotic/validators/maximum.hpp>
+#include <userver/chaotic/validators/min_length.hpp>
+#include <userver/chaotic/validators/minimum.hpp>
+#include <userver/chaotic/validators/pattern.hpp>
 #include <userver/chaotic/with_type.hpp>
 #include <userver/formats/json/inline.hpp>
 #include <userver/formats/json/value_builder.hpp>
+#include <userver/utils/string_literal.hpp>
 
 USERVER_NAMESPACE_BEGIN
 
@@ -118,7 +122,7 @@ TEST(Primitive, StringMinMaxLength) {
     );
 }
 
-static constexpr std::string_view kPattern = "fo.*";
+static constexpr utils::StringLiteral kPattern = "fo.*";
 
 TEST(Primitive, StringPattern) {
     auto local_json = formats::json::MakeObject("1", "foo", "2", "bar");

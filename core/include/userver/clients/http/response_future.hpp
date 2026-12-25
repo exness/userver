@@ -22,12 +22,17 @@ class RequestState;
 
 namespace impl {
 class EasyWrapper;
+class ResponseFutureBackend;
 }  // namespace impl
 
 /// @brief Allows to perform a request concurrently with other work without
 /// creating an extra coroutine for waiting.
 class ResponseFuture final {
 public:
+    /// @brief Adapts an alternative asynchronous HTTP operation.
+    /// @pre backend is not null and implements the ResponseFuture lifetime and cancellation contracts.
+    explicit ResponseFuture(std::unique_ptr<impl::ResponseFutureBackend> backend);
+
     ResponseFuture(ResponseFuture&& other) noexcept;
     ResponseFuture& operator=(ResponseFuture&&) noexcept;
     ResponseFuture(const ResponseFuture&) = delete;
@@ -35,6 +40,8 @@ public:
     ~ResponseFuture();
 
     /// @brief Cancel the request in flight
+    /// @warning Not thread-safe with respect to @ref clients::http::ResponseFuture::Wait.
+    /// Do not call Cancel() and Wait() concurrently on the same object.
     void Cancel();
 
     /// @brief Keep executing the request but do not care any more about the result. It is fine to destroy this future
@@ -61,12 +68,14 @@ public:
 
 private:
     void CancelOrDetach();
+    bool IsDetached() const noexcept;
 
     engine::Future<std::shared_ptr<Response>> future_;
     engine::Deadline deadline_;
     std::shared_ptr<RequestState> request_state_;
     bool was_deadline_propagated_{false};
-    CancellationPolicy cancellation_policy_;
+    CancellationPolicy cancellation_policy_{CancellationPolicy::kCancel};
+    std::unique_ptr<impl::ResponseFutureBackend> alternative_;
 };
 
 }  // namespace clients::http

@@ -1,18 +1,26 @@
 #pragma once
 
 #include <array>
+#include <optional>
+#include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 #include <userver/chaotic/object.hpp>
 #include <userver/chaotic/primitive.hpp>
 #include <userver/chaotic/sax_parser/primitive.hpp>
+#include <userver/chaotic/sax_parser_join.hpp>
 #include <userver/formats/json/parser/array_parser.hpp>
 #include <userver/formats/json/parser/dummy_parser.hpp>
+#include <userver/formats/json/parser/nullable_item_parser.hpp>
 #include <userver/formats/json/parser/parser_json.hpp>
 #include <userver/formats/json/value_builder.hpp>
+#include <userver/utils/assert.hpp>
 #include <userver/utils/constexpr_indices.hpp>
 #include <userver/utils/meta.hpp>
 #include <userver/utils/overloaded.hpp>
+#include <userver/utils/string_literal.hpp>
 #include <userver/utils/trivial_map.hpp>
 
 USERVER_NAMESPACE_BEGIN
@@ -34,26 +42,23 @@ private:
     std::string key_;
 };
 
-template <typename DescriptorType>
-struct FieldModeSubscriber {};
-
-template <typename DescriptorType>
-struct FieldModeSubscriber<Required<DescriptorType>> {
-    using Type = formats::json::parser::SubscriberSink<TypeOfDescriptor<DescriptorType>>;
+template <typename Mode>
+struct FieldModeParser {
+    using Type = Parser<typename Mode::Descriptor>;
 };
 
-template <typename DescriptorType>
-struct FieldModeSubscriber<Optional<DescriptorType>> {
-    using Type = formats::json::parser::SubscriberSinkOptional<TypeOfDescriptor<DescriptorType>>;
-};
-
-template <typename DescriptorType, typename T, const T& Default>
-struct FieldModeSubscriber<Defaulted<DescriptorType, T, Default>> {
-    using Type = formats::json::parser::SubscriberSink<TypeOfDescriptor<DescriptorType>>;
+// Handle null before the enum's string/integer parser rejects it.
+// Required enum fields keep using the non-nullable parser.
+template <typename Enum>
+requires std::is_enum_v<Enum>
+struct FieldModeParser<Optional<Primitive<Enum>>> {
+    using ValueParser = Parser<Primitive<Enum>>;
+    using NullableParser = formats::json::parser::NullableItemParser<std::optional<Enum>, ValueParser>;
+    using Type = JoinedParser<NullableParser, ValueParser>;
 };
 
 template <typename Field>
-using FieldSubscriber = typename FieldModeSubscriber<typename Field::ModeDescriptorType>::Type;
+using FieldSubscriber = formats::json::parser::SubscriberSinkOptional<TypeOfDescriptor<typename Field::Descriptor>>;
 
 template <typename Unknown>
 class UnknownFieldsParser {};
@@ -138,7 +143,11 @@ public:
 
     formats::json::parser::BaseParser& GetParser() { return parser_.GetParser(); }
 
-    void Reset() { parser_.Reset(); }
+    void Reset() {
+        parser_.Reset();
+        map_.clear();
+        key_.clear();
+    }
 
     template <typename U>
     void SetExtra(U& s)
@@ -163,13 +172,44 @@ private:
     std::string key_;
 };
 
-template <typename Struct, typename Unknown, typename... Field>
+template <typename Struct, typename... Fields>
+struct ObjectStorage {
+    using ResultType = Struct;
+
+    std::tuple<std::optional<TypeOfDescriptor<typename Fields::Descriptor>>...> fields;
+    std::array<bool, sizeof...(Fields)> seen{};
+
+    template <std::size_t Idx>
+    auto& Get() {
+        return std::get<Idx>(fields);
+    }
+
+    ResultType Extract() {
+        return std::apply(
+            [](auto&... values) { return ResultType{ObjectStorage::template ExtractField<Fields>(values)...}; },
+            fields
+        );
+    }
+
+private:
+    template <typename Field, typename Value>
+    static decltype(auto) ExtractField(std::optional<Value>& value) {
+        if constexpr (meta::IsInstantiationOf<typename Field::ModeDescriptorType, Optional>) {
+            return std::move(value);
+        } else {
+            UASSERT(value.has_value());
+            return std::move(*value);
+        }
+    }
+};
+
+template <typename Storage, typename Unknown, typename... Field>
 class FieldSubparser {
     static constexpr std::size_t Count = sizeof...(Field);
 
 public:
-    FieldSubparser(Struct& object)
-        : object_(object)
+    explicit FieldSubparser(Storage& storage)
+        : storage_(storage)
     {}
 
     void Key(std::string_view key) {
@@ -180,7 +220,7 @@ public:
             is_key_known_ = true;
         } else {
             // Unknown field
-            unknown_field_parser_.Key(key, compiler::GetTypeName<Struct>());
+            unknown_field_parser_.Key(key, compiler::GetTypeName<typename Storage::ResultType>());
             is_key_known_ = false;
         }
     }
@@ -215,37 +255,37 @@ public:
 
         if constexpr (meta::IsInstantiationOf<ModeDescriptorType, Required>) {
             static_assert(Idx < Count);
-            if (!seen_[Idx]) {
+            if (!storage_.seen[Idx]) {
                 throw formats::json::parser::InternalParseError(
                     fmt::format("missing required field '{}'", FieldType::Name)
                 );
             }
         } else if constexpr (IsDefaulted<ModeDescriptorType>::value) {
-            using TargetType = std::decay_t<decltype(object_.*FieldType::kField)>;
-            using DefaultType = std::decay_t<decltype(ModeDescriptorType::DefaultValue)>;
+            if (storage_.seen[Idx]) {
+                return;
+            }
+
+            auto& target = storage_.template Get<Idx>();
+            using TargetType = typename FieldType::FieldType;
+            using DefaultType = std::decay_t<decltype(ModeDescriptorType::GetDefaultValue())>;
             if constexpr (std::is_same_v<TargetType, DefaultType>) {
-                object_.*FieldType::kField = ModeDescriptorType::DefaultValue;
+                target = ModeDescriptorType::GetDefaultValue();
             } else if constexpr (std::is_arithmetic_v<TargetType> && std::is_arithmetic_v<DefaultType>) {
-                object_.*FieldType::kField = TargetType{ModeDescriptorType::DefaultValue};
+                target = TargetType{ModeDescriptorType::GetDefaultValue()};
             } else {
-                object_.*FieldType::kField = chaotic::ConvertTo<TargetType>(ModeDescriptorType::DefaultValue);
+                target = chaotic::ConvertTo<TargetType>(ModeDescriptorType::GetDefaultValue());
             }
         }
     }
 
-    void Reset() {
-        seen_ = {};
+    void Reset() { unknown_field_parser_.Reset(); }
 
-        unknown_field_parser_.Reset();
-    }
-
-    void SetExtra(Struct& s) { unknown_field_parser_.SetExtra(s); }
+    void SetExtra(typename Storage::ResultType& s) { unknown_field_parser_.SetExtra(s); }
 
 private:
-    std::array<bool, sizeof...(Field)> seen_ = {};
-    std::variant<std::monostate, Parser<typename Field::Descriptor>...> parser_{};
+    std::variant<std::monostate, typename FieldModeParser<typename Field::ModeDescriptorType>::Type...> parser_{};
     std::variant<std::monostate, FieldSubscriber<Field>...> subscriber_{};
-    Struct& object_;
+    Storage& storage_;
 
     UnknownFieldsParser<Unknown> unknown_field_parser_;
     bool is_key_known_{false};
@@ -253,12 +293,12 @@ private:
     template <std::size_t Idx, typename FieldType>
     void HandleKey() {
         static_assert(Idx < Count);
-        if (seen_[Idx]) {
+        if (storage_.seen[Idx]) {
             throw formats::json::parser::InternalParseError(fmt::format("duplicate key '{}'", FieldType::Name));
         }
 
         // Mark key name as seen
-        seen_[Idx] = true;
+        storage_.seen[Idx] = true;
 
         // Create field parser, use Idx instead of FieldType due to possible duplicates
         parser_.template emplace<Idx + 1>();
@@ -266,7 +306,7 @@ private:
         p.Reset();
 
         // Subscribe on field
-        subscriber_.template emplace<Idx + 1>(object_.*FieldType::kField);
+        subscriber_.template emplace<Idx + 1>(storage_.template Get<Idx>());
         auto& s = std::get<Idx + 1>(subscriber_);
         p.Subscribe(s);
     }
@@ -276,42 +316,33 @@ private:
         return {&FieldSubparser::HandleKey<Idx, Field>...};
     }
 
-    static constexpr std::string_view kKeys[] = {Field::Name...};
+    static constexpr utils::StringLiteral kKeys[] = {Field::Name...};
     static constexpr auto kKeyHandlers = MakeHandlers(std::make_index_sequence<Count>{});
     static constexpr utils::TrivialBiMap kKeyHandlersMap = utils::MakeTrivialBiMap<kKeys, kKeyHandlers>();
 };
 
-template <typename Struct, typename Unknown>
-class FieldSubparser<Struct, Unknown> {
+template <typename Storage, typename Unknown>
+class FieldSubparser<Storage, Unknown> : public UnknownFieldsParser<Unknown> {
 public:
-    FieldSubparser(Struct& object)
-        : object_(object)
-    {}
+    explicit FieldSubparser(Storage&) {}
 
-    void Key(std::string_view key) { unknown_field_parser_.Key(key, compiler::GetTypeName<Struct>()); }
-
-    formats::json::parser::BaseParser& GetParser() { return unknown_field_parser_.GetParser(); }
+    void Key(std::string_view key) {
+        UnknownFieldsParser<Unknown>::Key(key, compiler::GetTypeName<typename Storage::ResultType>());
+    }
 
     void ValidateSeen() {}
-
-    void Reset() { unknown_field_parser_.Reset(); }
-
-    void SetExtra(Struct& s) { unknown_field_parser_.SetExtra(s); }
-
-private:
-    Struct& object_;
-
-    UnknownFieldsParser<Unknown> unknown_field_parser_;
 };
 
 template <typename StructType, typename Unknown, typename... Fields>
 class ObjectParser final : public formats::json::parser::TypedParser<StructType> {
-public:
-    using formats::json::parser::TypedParser<StructType>::TypedParser;
+    static_assert(std::is_aggregate_v<StructType>, "chaotic::Object requires an aggregate");
 
+    using Storage = ObjectStorage<StructType, Fields...>;
+
+public:
     void Reset() override {
         state_ = State::kStart;
-        result_ = {};
+        storage_ = {};
         field_subparser_.Reset();
     }
 
@@ -342,8 +373,9 @@ public:
                 key_.clear();
 
                 field_subparser_.ValidateSeen();
-                field_subparser_.SetExtra(result_);
-                this->SetResult(std::move(result_));
+                auto result = storage_.Extract();
+                field_subparser_.SetExtra(result);
+                this->SetResult(std::move(result));
                 break;
         }
     }
@@ -369,10 +401,39 @@ private:
     };
     State state_;
 
-    StructType result_;
+    Storage storage_;
     std::string key_;
 
-    FieldSubparser<StructType, Unknown, Fields...> field_subparser_{result_};
+    FieldSubparser<Storage, Unknown, Fields...> field_subparser_{storage_};
+};
+
+template <typename StructType>
+class ObjectParser<StructType, UnknownFields::StoreJson> final
+    : public formats::json::parser::TypedParser<StructType>,
+      private formats::json::parser::Subscriber<formats::json::Value> {
+    static_assert(std::is_aggregate_v<StructType>, "chaotic::Object requires an aggregate");
+
+public:
+    ObjectParser() { json_parser_.Subscribe(*this); }
+
+    void StartObject() override {
+        json_parser_.Reset();
+        this->parser_state_->PushParser(json_parser_);
+        json_parser_.StartObject();
+    }
+
+private:
+    void OnSend(formats::json::Value&& value) override {
+        StructType result{};
+        result.extra = std::move(value);
+        this->SetResult(std::move(result));
+    }
+
+    std::string Expected() const override { return "object"; }
+
+    std::string GetPathItem() const override { return {}; }
+
+    formats::json::parser::JsonValueParser json_parser_;
 };
 
 }  // namespace chaotic::sax::impl

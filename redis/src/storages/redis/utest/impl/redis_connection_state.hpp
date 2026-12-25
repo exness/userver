@@ -4,7 +4,6 @@
 
 #include <storages/redis/client_impl.hpp>
 #include <storages/redis/impl/sentinel.hpp>
-#include <storages/redis/impl/subscribe_sentinel.hpp>
 #include <storages/redis/subscribe_client_impl.hpp>
 
 USERVER_NAMESPACE_BEGIN
@@ -29,7 +28,6 @@ private:
     std::shared_ptr<storages::redis::impl::ThreadPools> thread_pools_;
     std::shared_ptr<storages::redis::impl::Sentinel> sentinel_;
     ClientPtr client_;
-    std::shared_ptr<storages::redis::impl::SubscribeSentinel> subscribe_sentinel_;
     SubscribeClientPtr subscribe_client_;
 };
 

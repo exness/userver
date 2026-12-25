@@ -65,11 +65,11 @@ Value::Value(impl::ValueImplPtr impl)
     : impl_(std::move(impl))
 {}
 
-Value Value::operator[](const std::string& name) const { return Value((*impl_)[name]); }
+Value Value::operator[](std::string_view name) const { return Value((*impl_)[name]); }
 
 Value Value::operator[](uint32_t index) const { return Value((*impl_)[index]); }
 
-bool Value::HasMember(const std::string& name) const { return impl_->HasMember(name); }
+bool Value::HasMember(std::string_view name) const { return impl_->HasMember(name); }
 
 Value::const_iterator Value::begin() const { return {*impl_, impl_->Begin()}; }
 Value::const_iterator Value::end() const { return {*impl_, impl_->End()}; }
@@ -337,11 +337,13 @@ void Value::SetDuplicateFieldsPolicy(DuplicateFieldsPolicy policy) { impl_->SetD
 
 void Value::CheckNotMissing() const { impl_->CheckNotMissing(); }
 
+void Value::CheckArray() const { impl_->CheckIsArray(); }
+
 void Value::CheckArrayOrNull() const {
     if (IsNull()) {
         return;
     }
-    impl_->CheckIsArray();
+    CheckArray();
 }
 
 void Value::CheckDocumentOrNull() const {
@@ -352,8 +354,7 @@ void Value::CheckDocumentOrNull() const {
 }
 
 Document Value::GetInternalArrayDocument() const {
-    CheckNotMissing();
-    impl_->CheckIsArray();
+    CheckArray();
     return AsDocumentUnchecked(*impl_);
 }
 

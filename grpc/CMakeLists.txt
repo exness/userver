@@ -13,7 +13,9 @@ if(NOT TARGET userver-api-common-protos)
     include(SetupGoogleProtoApis)
 endif()
 
-file(GLOB_RECURSE SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/include/*pp ${CMAKE_CURRENT_SOURCE_DIR}/src/*pp)
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/include/*pp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/*pp
+)
 
 file(GLOB_RECURSE UNIT_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/*pp
      ${CMAKE_CURRENT_SOURCE_DIR}/utest/src/*_test.cpp
@@ -168,6 +170,7 @@ if(USERVER_BUILD_TESTS)
         PROTOS # Absolute paths are allowed
                ${CMAKE_CURRENT_SOURCE_DIR}/proto/tests/unit_test.proto
                # As well as paths relative to CMAKE_CURRENT_SOURCE_DIR
+               tests/arena.proto
                tests/messages.proto
                tests/proto2_service.proto
                tests/protobuf.proto

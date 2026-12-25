@@ -3,13 +3,12 @@
 /// @file userver/fs/blocking/file_descriptor.hpp
 /// @brief @copybrief fs::blocking::FileDescriptor
 
+#include <filesystem>
 #include <span>
 #include <string_view>
 
-#include <userver/utils/boost_filesystem_file_status.hpp>
-#include <userver/utils/zstring_view.hpp>
-
 #include <userver/fs/blocking/open_mode.hpp>
+#include <userver/utils/zstring_view.hpp>
 
 extern "C" {
 struct iovec;
@@ -31,7 +30,7 @@ public:
     static FileDescriptor Open(
         utils::zstring_view path,
         OpenMode flags,
-        boost::filesystem::perms perms = boost::filesystem::perms::owner_read | boost::filesystem::perms::owner_write
+        std::filesystem::perms perms = std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
     );
 
     /// @brief Open a directory node

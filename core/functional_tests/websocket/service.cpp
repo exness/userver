@@ -1,3 +1,6 @@
+#include <stdexcept>
+#include <string_view>
+
 #include <userver/clients/dns/component.hpp>
 #include <userver/testsuite/testsuite_support.hpp>
 
@@ -7,6 +10,8 @@
 #include <userver/engine/sleep.hpp>
 #include <userver/server/handlers/tests_control.hpp>
 #include <userver/server/handlers/websocket_handler.hpp>
+#include <userver/server/middlewares/http_middleware_base.hpp>
+#include <userver/server/request/request_context.hpp>
 #include <userver/utils/async.hpp>
 #include <userver/utils/daemon_run.hpp>
 
@@ -16,6 +21,23 @@ struct HandshakeData {
     std::string origin;
 };
 
+const utils::AnyStorageDataTag<server::request::StorageContext, HandshakeData> kHandshakeData;
+
+class HandshakeOriginMiddleware final : public server::middlewares::HttpMiddlewareBase {
+public:
+    static constexpr std::string_view kName = "handshake-origin-middleware";
+
+    explicit HandshakeOriginMiddleware(const server::handlers::HttpHandlerBase&) {}
+
+private:
+    void HandleRequest(server::http::HttpRequest& request, server::request::RequestContext& context) const override {
+        Next(request, context);
+        if (auto* data = context.GetDataOptional(kHandshakeData); data && !data->origin.empty()) {
+            data->origin += "/after-next";
+        }
+    }
+};
+
 class WebsocketsHandler final : public server::handlers::WebsocketHandlerBase {
 public:
     static constexpr std::string_view kName = "websocket-handler";
@@ -23,12 +45,13 @@ public:
     using WebsocketHandlerBase::WebsocketHandlerBase;
 
     bool HandleHandshake(server::http::HttpRequest& request, server::request::RequestContext& context) const override {
-        context.SetUserData(HandshakeData{request.GetHeader("Origin")});
+        static_cast<void>(context.GetInitialDynamicConfig());
+        context.EmplaceData(kHandshakeData, request.GetHeader("Origin"));
         return true;
     }
 
     void Handle(websocket::WebSocketConnection& chat, server::request::RequestContext& context) const override {
-        const auto& origin = context.GetUserData<HandshakeData>().origin;
+        const auto& origin = context.GetData(kHandshakeData).origin;
         if (!origin.empty()) {
             chat.Send({origin, {}, true});
         }
@@ -44,6 +67,16 @@ public:
             if (message.data == "close") {
                 chat.Close(websocket::CloseStatus::kGoingAway);
                 break;
+            }
+
+            if (message.data == "check-initial-dynamic-config") {
+                try {
+                    static_cast<void>(context.GetInitialDynamicConfig());
+                    chat.Send({"invalid", {}, true});
+                } catch (const std::logic_error&) {
+                    chat.Send({"ok", {}, true});
+                }
+                continue;
             }
 
             chat.Send(message);
@@ -76,8 +109,8 @@ public:
                 }
                 chat.Send(message);
             } else {
-                // we could've sent yet another server::websocket::Message
-                // e.g. chat.SendBinary(server::websocket::Message{ "blah", {}, true });
+                // Let the worker process I/O for other connections.
+                engine::Yield();
             }
         }
         if (message.close_status) {
@@ -149,6 +182,7 @@ public:
 int main(int argc, char* argv[]) {
     const auto component_list =
         components::MinimalServerComponentList()
+            .Append<server::middlewares::SimpleHttpMiddlewareFactory<HandshakeOriginMiddleware>>()
             .Append<WebsocketsHandler>()
             .Append<WebsocketsHandlerAlt>()
             .Append<WebsocketsFullDuplexHandler>()

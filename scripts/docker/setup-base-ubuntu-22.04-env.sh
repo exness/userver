@@ -114,12 +114,17 @@ apt clean all
 # You could override those versions from command line
 export GRPC_VERSION=${GRPC_VERSION:=v1.54.3}
 export AMQP_VERSION=${AMQP_VERSION:=v4.3.18}
-export CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:=v2.5.1}
+export CLICKHOUSE_VERSION=${CLICKHOUSE_VERSION:=v2.6.2}
 export ROCKSDB_VERSION=${ROCKSDB_VERSION:=v8.9.1}
 export POSTGRESQL_VERSION=${POSTGRESQL_VERSION:=14}
 
 # Installing gRPC library from sources
 ./ubuntu_install_grpc.sh
+
+# Installing aklomp/base64 library from sources
+./ubuntu_install_base64.sh
+
+./ubuntu_install_simdjson.sh
 
 # Installing amqp/rabbitmq client libraries from sources
 ./ubuntu_install_rabbitmq_dev.sh

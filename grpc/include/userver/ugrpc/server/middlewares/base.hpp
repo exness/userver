@@ -3,6 +3,7 @@
 /// @file userver/ugrpc/server/middlewares/base.hpp
 /// @brief @copybrief ugrpc::server::MiddlewareBase
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -14,9 +15,11 @@
 #include <userver/middlewares/groups.hpp>
 #include <userver/middlewares/runner.hpp>
 #include <userver/utils/impl/internal_tag_fwd.hpp>
+#include <userver/utils/optional_ref.hpp>
 
 #include <userver/ugrpc/rpc_type.hpp>
 #include <userver/ugrpc/server/call_context.hpp>
+#include <userver/ugrpc/server/middlewares/fwd.hpp>
 
 namespace google::protobuf {
 
@@ -63,11 +66,12 @@ struct ServiceInfo final {
 /// @ingroup userver_grpc_server_middlewares
 ///
 /// @brief Context for middleware-specific data during gRPC call.
+/// @details Can be used without a coroutine.
 class MiddlewareCallContext final : public CallContextBase {
 public:
     /// @cond
     // For internal use only
-    MiddlewareCallContext(utils::impl::InternalTag, impl::CallState& state, grpc::Status& status);
+    MiddlewareCallContext(utils::impl::InternalTag, impl::CallState& state, std::optional<grpc::Status>& status);
     /// @endcond
 
     /// @brief Aborts the RPC, returning the specified status to the upstream client, see details below.
@@ -76,15 +80,18 @@ public:
     ///
     /// If that method is called in methods:
     ///
-    /// 1. @ref MiddlewareBase::OnCallStart - remaining OnCallStart hooks won't be called. Will be called OnCallFinish
-    ///    hooks of middlewares that was called before `SetError`
-    /// 2. @ref MiddlewareBase::PostRecvMessage or @ref ugrpc::server::MiddlewareBase::PreSendMessage :
+    /// 1. @ref ugrpc::server::MiddlewareBase::PreCallStart - remaining PreCallStart hooks and the handler task
+    ///    won't run. Only previously successful PreCallStart hooks are paired with PostCallFinish.
+    /// 2. @ref ugrpc::server::MiddlewareBase::OnCallStart - remaining OnCallStart hooks won't be called.
+    ///    OnCallFinish hooks will be called for middlewares whose OnCallStart succeeded before `SetError`.
+    ///    PostCallFinish hooks will be called for middlewares whose PreCallStart succeeded.
+    /// 3. @ref ugrpc::server::MiddlewareBase::PostRecvMessage or @ref ugrpc::server::MiddlewareBase::PreSendMessage :
+    ///    PostCallFinish hooks will be called for middlewares whose PreCallStart succeeded.
     ///    * unary: handler won't be called - all. All `OnCallFinish` hooks will be called.
     ///    * stream: from Read/Write throws a special exception, that ends a handler. All `OnCallFinish` hooks will be
     ///      called.
-    /// 3. @ref MiddlewareBase::OnCallFinish - all `OnCallFinish` will be called, despite of `SetError` and exceptions.
-    ///    If the request is going to end with the error status, then the status is replaced with the status of the
-    ///    current hook.
+    /// 4. @ref ugrpc::server::MiddlewareBase::OnCallFinish and @ref ugrpc::server::MiddlewareBase::PostCallFinish -
+    ///    have no effect on the final status or remaining hooks.
     ///
     /// Example usage
     ///
@@ -94,17 +101,58 @@ public:
     /// @returns RPC type
     RpcType GetRpcType() const noexcept;
 
-    /// @brief Get values extracted from dynamic_config. Snapshot will be
-    /// deleted when the last middleware completes.
+    /// @brief Get the initial dynamic config snapshot.
+    /// Available in @ref ugrpc::server::MiddlewareBase::PreCallStart and
+    /// @ref ugrpc::server::MiddlewareBase::OnCallStart, and in the initial request's
+    /// @ref ugrpc::server::MiddlewareBase::PostRecvMessage for unary and server-streaming RPCs.
+    /// The snapshot is released before the handler runs; do not access it in completion hooks.
     const dynamic_config::Snapshot& GetInitialDynamicConfig() const;
+
+    /// @brief Serialized size of the request message most recently received on this call.
+    ///
+    /// This is the size of the wire buffer, which is cheaper than calling
+    /// `google::protobuf::Message::ByteSizeLong` on the parsed request.
+    /// For a streaming RPC it is the latest message read so far, not a distinguished final request of the RPC:
+    /// another request message may still arrive.
+    ///
+    /// While the call is running, only the read side may call this. On a bidirectional stream `PostRecvMessage`
+    /// runs concurrently with the write side, and calling this from `PreSendMessage` or `PreSendStatus` is a data
+    /// race. `OnCallFinish` runs after both sides have completed.
+    std::optional<std::size_t> GetLatestRequestSizeBytes() const noexcept;
+
+    /// @brief Serialized size of the response message most recently sent on this call.
+    ///
+    /// This is the size of the wire buffer, which is cheaper than calling
+    /// `google::protobuf::Message::ByteSizeLong` on the response.
+    /// For a streaming RPC it is the latest message sent so far, not a distinguished final response of the RPC:
+    /// another response message may still be sent.
+    ///
+    /// The response is serialized after `PreSendMessage` and `PreSendStatus`, because those hooks may modify it or
+    /// replace it with an error. In those hooks the size is empty for unary and client-streaming RPCs, and it is the
+    /// previous message for a response stream. `OnCallFinish` runs after serialization; there it is empty if
+    /// serializing the final response failed.
+    ///
+    /// While the call is running, only the write side may call this. On a bidirectional stream `PreSendMessage` runs
+    /// concurrently with the read side, and calling this from `PostRecvMessage` is a data race. `OnCallFinish` runs
+    /// after both sides have completed.
+    std::optional<std::size_t> GetLatestResponseSizeBytes() const noexcept;
 
     /// @cond
     // For internal use only.
     ugrpc::impl::RpcStatisticsScope& GetStatistics(utils::impl::InternalTag);
     /// @endcond
 
+    /// @brief Get the span of the current RPC, or std::nullopt if it has not been created at this stage.
+    utils::OptionalRef<tracing::Span> GetOptionalSpan() noexcept;
+
+    /// @brief Get the span of the current RPC.
+    /// @warning Do not call this method from @ref ugrpc::server::MiddlewareBase::PreCallStart or
+    /// @ref ugrpc::server::MiddlewareBase::PostCallFinish because the span may be absent.
+    /// Use @ref ugrpc::server::MiddlewareCallContext::GetOptionalSpan in these hooks.
+    tracing::Span& GetSpan();
+
 private:
-    grpc::Status& status_;
+    std::optional<grpc::Status>& status_;
 };
 
 /// @ingroup userver_base_classes userver_grpc_server_middlewares
@@ -119,10 +167,14 @@ public:
 
     virtual ~MiddlewareBase();
 
+    /// @brief Invoked in pipeline order before scheduling the handler task.
+    /// @details Runs outside a coroutine. Must be fast, non-blocking and use no coroutine-specific APIs.
+    /// Calling @ref ugrpc::server::MiddlewareCallContext::SetError or throwing stops acceptance and
+    /// prevents the handler task from starting.
+    virtual void PreCallStart(MiddlewareCallContext& context) const;
+
     /// @brief This hook is invoked once per Call (RPC), after the message metadata is received, but before the handler
     /// function is called.
-    ///
-    /// If all OnCallStart succeeded => OnCallFinish will invoked after a success method call.
     virtual void OnCallStart(MiddlewareCallContext& context) const;
 
     /// @brief The function is invoked after each received message.
@@ -149,13 +201,23 @@ public:
     /// @brief This hook is invoked once per Call (RPC), after the handler function
     /// has finished execution and the final status is determined.
     ///
-    /// OnCallFinish is called exactly once per Call (RPC), regardless of whether
-    /// the call succeeded or failed. It's the final middleware hook in the call chain.
+    /// OnCallFinish is called in reverse pipeline order only for middlewares whose OnCallStart succeeded.
+    /// It runs before @ref ugrpc::server::MiddlewareBase::PostCallFinish.
     /// This is useful for cleanup operations, logging, or metrics collection that should
     /// happen after the RPC is completely processed.
     /// @param context The middleware call context containing call information
-    /// @param status The final status of the call, if available
+    /// @param status The final status, or std::nullopt if the RPC was interrupted.
+    /// Its presence does not guarantee delivery to the client.
     virtual void OnCallFinish(MiddlewareCallContext& context, const std::optional<grpc::Status>& status) const;
+
+    /// @brief Invoked once, in reverse pipeline order, for each successful
+    /// @ref ugrpc::server::MiddlewareBase::PreCallStart, after call processing ends.
+    /// @details May run outside a coroutine. Must be fast and non-blocking.
+    /// Use @ref ugrpc::server::MiddlewareCallContext::GetOptionalSpan to access the span.
+    /// @param context The call context. Data stored during PreCallStart remains available.
+    /// @param status The final status, or std::nullopt if the RPC was interrupted.
+    /// Its presence does not guarantee delivery to the client.
+    virtual void PostCallFinish(MiddlewareCallContext& context, const std::optional<grpc::Status>& status) const;
 };
 
 /// @ingroup userver_base_classes

@@ -1,9 +1,20 @@
 #include <server/http/http_request_parser.hpp>
 
+#include <initializer_list>
+#include <memory>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include <fmt/format.h>
+#include <gmock/gmock.h>
+
 #include <server/http/create_parser_test.hpp>
+#include <userver/http/common_headers.hpp>
+#include <userver/server/http/form_data_arg.hpp>
+#include <userver/server/http/http_request_builder.hpp>
+#include <userver/utest/assert_macros.hpp>
 #include <userver/utest/utest.hpp>
 
 USERVER_NAMESPACE_BEGIN
@@ -41,6 +52,26 @@ constexpr std::string_view kHttpRequestBodySimple =
     "Host: localhost:11235\r\nContent-Length: 4\r\n\r\n"
     "body";
 
+constexpr std::string_view kMultipartContentType = "multipart/form-data; boundary=example";
+constexpr std::string_view kMultipartBody =
+    "--example\r\n"
+    "Content-Disposition: form-data; name=\"greeting\"\r\n\r\n"
+    "hello\r\n"
+    "--example--\r\n";
+constexpr std::string_view kEmptyMultipartBody = "--example--\r\n";
+
+std::shared_ptr<server::http::HttpRequest> ParsePostRequest(std::string_view content_type, std::string_view body) {
+    std::shared_ptr<server::http::HttpRequest> request;
+    const auto parser = server::CreateTestParser([&request](auto parsed) { request = std::move(parsed); });
+    EXPECT_TRUE(parser->Parse(fmt::format(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+        content_type,
+        body.size(),
+        body
+    )));
+    return request;
+}
+
 }  // namespace
 
 UTEST(HttpRequestParserParser, Small) {
@@ -58,6 +89,30 @@ UTEST(HttpRequestParserParser, Small) {
 
     parser->Parse(kHttpRequestSmall);
     EXPECT_EQ(parsed, true);
+}
+
+UTEST(HttpRequestParserParser, FragmentedHeadAfterGet) {
+    using server::http::HttpMethod;
+    std::vector<HttpMethod> methods;
+    auto parser = server::CreateTestParser([&methods](std::shared_ptr<server::http::HttpRequest>&& request) {
+        methods.push_back(request->GetMethod());
+    });
+
+    ASSERT_TRUE(parser->Parse(kHttpRequestSmall));
+    ASSERT_TRUE(parser->Parse("HEAD /he"));
+    EXPECT_FALSE(parser->Parse("llo HTTP/X\r\n\r\n"));
+    EXPECT_EQ(methods, (std::vector<HttpMethod>{HttpMethod::kGet, HttpMethod::kHead}));
+}
+
+UTEST(HttpRequestParserParser, HeadBeforeInvalidSeparator) {
+    auto method = server::http::HttpMethod::kUnknown;
+    auto parser = server::CreateTestParser([&method](std::shared_ptr<server::http::HttpRequest>&& request) {
+        method = request->GetMethod();
+    });
+
+    ASSERT_TRUE(parser->Parse("HE"));
+    EXPECT_FALSE(parser->Parse("AD! / HTTP/1.1\r\n\r\n"));
+    EXPECT_EQ(method, server::http::HttpMethod::kHead);
 }
 
 UTEST(HttpRequestParserParser, OriginUrl) {
@@ -124,6 +179,11 @@ UTEST(HttpRequestParserParser, HeadersSimple) {
 
         EXPECT_EQ(request->HasHeader("user-agent"), true);
         EXPECT_EQ(request->GetHeader("user-agent"), "curl/7.58.0");
+
+        EXPECT_THAT(request->TryGetHeader("host"), testing::Optional(testing::Eq("localhost:11235")));
+        EXPECT_THAT(request->TryGetHeader(http::headers::kHost), testing::Optional(testing::Eq("localhost:11235")));
+        EXPECT_FALSE(request->TryGetHeader("content-type"));
+        EXPECT_FALSE(request->TryGetHeader(http::headers::kContentType));
     });
 
     parser->Parse(kHttpRequestHeadersSimple);
@@ -162,6 +222,9 @@ UTEST(HttpRequestParserParser, HeadersCaseInsensitive) {
 
         EXPECT_EQ(request->HasHeader("user-agent"), true);
         EXPECT_EQ(request->GetHeader("user-agent"), "curl/7.58.0");
+
+        EXPECT_THAT(request->TryGetHeader("HOST"), testing::Optional(testing::Eq("localhost:11235")));
+        EXPECT_THAT(request->TryGetHeader(http::headers::kUserAgent), testing::Optional(testing::Eq("curl/7.58.0")));
     });
 
     parser->Parse(kHttpRequestHeadersCaseInsensitive);
@@ -201,6 +264,66 @@ UTEST(HttpRequestParserParser, BodySimple) {
     EXPECT_EQ(parsed, true);
 }
 
+UTEST_DEATH(HttpRequestMultipartDeathTest, AccessRequiresParsing) {
+    const auto request = ParsePostRequest(kMultipartContentType, kMultipartBody);
+    ASSERT_TRUE(request);
+
+    EXPECT_UINVARIANT_FAILURE(request->GetFormDataArg("greeting"));
+    EXPECT_UINVARIANT_FAILURE(request->GetFormDataArgVector("greeting"));
+    EXPECT_UINVARIANT_FAILURE(request->HasFormDataArg("greeting"));
+    EXPECT_UINVARIANT_FAILURE(request->FormDataArgCount());
+    EXPECT_UINVARIANT_FAILURE(request->FormDataArgNames());
+}
+
+UTEST(HttpRequestMultipart, RepeatedParsingPreservesReferences) {
+    const auto request =
+        server::http::HttpRequestBuilder{}
+            .AddHeader("Content-Type", std::string{kMultipartContentType})
+            .AddHeader("Content-Encoding", "Identity")
+            .SetBody(std::string{kMultipartBody})
+            .Build();
+    request->ParseMultipartFormData();
+    ASSERT_TRUE(request->HasFormDataArg("greeting"));
+    const auto& field = request->GetFormDataArg("greeting");
+    const auto& values = request->GetFormDataArgVector("greeting");
+    ASSERT_EQ(field.value, "hello");
+    EXPECT_EQ(field.value.data(), request->RequestBody().data() + kMultipartBody.find("hello"));
+
+    request->ParseMultipartFormData();
+
+    EXPECT_EQ(&request->GetFormDataArg("greeting"), &field);
+    EXPECT_EQ(&request->GetFormDataArgVector("greeting"), &values);
+    EXPECT_EQ(request->GetFormDataArgVector("greeting").size(), 1);
+    EXPECT_EQ(request->FormDataArgCount(), 1);
+    EXPECT_EQ(request->FormDataArgNames(), std::vector<std::string>{"greeting"});
+}
+
+UTEST_DEATH(HttpRequestMultipartDeathTest, ParsedMultipartBodyIsImmutable) {
+    for (const auto body : {kMultipartBody, kEmptyMultipartBody}) {
+        SCOPED_TRACE(body);
+        const auto request = ParsePostRequest(kMultipartContentType, body);
+        ASSERT_TRUE(request);
+        request->ParseMultipartFormData();
+
+        EXPECT_UINVARIANT_FAILURE(request->SetRequestBody("replacement"));
+        EXPECT_UINVARIANT_FAILURE(request->ExtractRequestBody());
+    }
+}
+
+UTEST(HttpRequestMultipart, NonMultipartBodyRemainsMutable) {
+    const auto request = ParsePostRequest("text/plain", "hello");
+    ASSERT_TRUE(request);
+    request->ParseMultipartFormData();
+
+    EXPECT_EQ(request->GetFormDataArg("greeting"), server::http::FormDataArg{});
+    EXPECT_TRUE(request->GetFormDataArgVector("greeting").empty());
+    EXPECT_FALSE(request->HasFormDataArg("greeting"));
+    EXPECT_EQ(request->FormDataArgCount(), 0);
+    EXPECT_TRUE(request->FormDataArgNames().empty());
+    request->SetRequestBody("replacement");
+    EXPECT_EQ(request->ExtractRequestBody(), "replacement");
+}
+
 // bad requests
 
 namespace {
@@ -235,10 +358,10 @@ UTEST(HttpRequestParserParser, NoURL) {
     auto parser = server::CreateTestParser([&parsed](std::shared_ptr<server::http::HttpRequest>&& request) {
         parsed = true;
 
-        EXPECT_EQ(request->GetMethod(), server::http::HttpMethod::kUnknown);
+        EXPECT_EQ(request->GetMethod(), server::http::HttpMethod::kGet);
     });
 
-    parser->Parse(kHttpRequestNoURL);
+    EXPECT_FALSE(parser->Parse(kHttpRequestNoURL));
     EXPECT_EQ(parsed, true);
 }
 

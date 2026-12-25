@@ -14,7 +14,9 @@ from chaotic import main
 from chaotic.back.cpp import renderer
 from chaotic.back.cpp import translator
 from chaotic.back.cpp import types as cpp_types
+from chaotic.front import parser as front_parser
 from chaotic.front import ref
+from chaotic.front import ref_resolver
 from chaotic.front import types as front_types
 
 INCLUDE_DIRS = [
@@ -84,7 +86,7 @@ def hash_schema(schema: Any) -> str:
 
 
 class CompilerBase:
-    def __init__(self, *, strict_parsing_default: bool) -> None:
+    def __init__(self, *, strict_parsing_default: bool, split_validator_includes: bool = False) -> None:
         self._variables_types: dict[str, dict[str, cpp_types.CppType]] = {}
         self._definitions: dict[
             str,
@@ -94,10 +96,10 @@ class CompilerBase:
         self._schema_hashes: dict[str, str] = {}
         self.seen_includes: dict[str, set[str]] = {}
         self._strict_parsing_default = strict_parsing_default
+        self._split_validator_includes = split_validator_includes
 
     def extract_definition_names(self, filepath: str) -> list[str]:
-        with open(filepath, 'r') as ifile:
-            content = yaml.load(ifile, Loader=yaml.CLoader)
+        content = front_parser.load_schema_file(filepath, yaml_loader=getattr(yaml, 'CLoader', yaml.Loader))
         return list(set(self._extract_definition_names(content)) - {''})
 
     def _extract_definition_names(self, content: Any) -> list[str]:
@@ -108,7 +110,7 @@ class CompilerBase:
                 filename = ref.Ref(ref_).file
                 refs.append(filename)
 
-            for value in content.values():
+            for _, value in ref_resolver.iter_schema_items(content):
                 refs += self._extract_definition_names(value)
 
             return refs
@@ -244,6 +246,7 @@ class CompilerBase:
                 infile_to_name_func=cpp_name_func,
                 autodiscover_default_dict=True,
                 strict_parsing_default=self._strict_parsing_default,
+                split_validator_includes=self._split_validator_includes,
             ),
         )
         types = gen.generate_types(
@@ -287,8 +290,7 @@ class CompilerBase:
 
     def _parse_variable_file(self, filepath: str, name: str) -> None:
         """Read the config file once, extracting default value and schema hash."""
-        with open(filepath, 'r') as fh:
-            content = yaml.load(fh, Loader=yaml.CLoader)
+        content = front_parser.load_schema_file(filepath, yaml_loader=getattr(yaml, 'CLoader', yaml.Loader))
         self._defaults[name] = content['default']
         schema = content.get('schema')
         if not schema:
@@ -353,9 +355,13 @@ class CompilerBase:
         name_lower = self.format_ns_name(name)
         var_type = types[f'::{namespace}::{name_lower}::VariableTypeRaw']
 
-        # types_fwd.hpp, types.{hpp,cpp}
+        types_cpp = ''
         assert len(outputs) == 1
         for file in outputs[0].files:
+            if file.ext == '.cpp':
+                assert not types_cpp, f'Several .cpp files are rendered for dynamic config variable {name}'
+                types_cpp = file.content
+                continue
             write_file(
                 os.path.join(
                     output_dir,
@@ -363,6 +369,7 @@ class CompilerBase:
                 ),
                 file.content,
             )
+        assert types_cpp, f'No .cpp file is rendered for dynamic config variable {name}'
 
         # variable.{hpp,cpp}
         schema_hash = self._schema_hashes[name]
@@ -381,6 +388,7 @@ class CompilerBase:
             'schema_hash': schema_hash,
             'namespace': namespace,
             'generate_taxi_aliases': generate_taxi_aliases,
+            'types_cpp': types_cpp,
         }
 
         tpl = self._jinja().get_template('variable.hpp.jinja')

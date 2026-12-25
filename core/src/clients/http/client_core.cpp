@@ -3,11 +3,15 @@
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
+#include <utility>
 
 #include <moodycamel/concurrentqueue.h>
 
 #include <userver/crypto/openssl.hpp>
+#include <userver/engine/async.hpp>
 #include <userver/logging/log.hpp>
+#include <userver/testsuite/http_allowed_urls_extra.hpp>
 #include <userver/tracing/manager.hpp>
 #include <userver/utils/algo.hpp>
 #include <userver/utils/async.hpp>
@@ -19,6 +23,7 @@
 #include <clients/http/easy_wrapper.hpp>
 #include <clients/http/statistics.hpp>
 #include <clients/http/testsuite.hpp>
+#include <curl-ev/easy.hpp>
 #include <curl-ev/multi.hpp>
 #include <curl-ev/ratelimit.hpp>
 #include <engine/ev/thread_pool.hpp>
@@ -149,8 +154,9 @@ Request ClientCore::CreateRequest() {
     if (testsuite_config_) {
         request.SetTestsuiteConfig(testsuite_config_);
     }
-    auto urls = allowed_urls_extra_.Read();
-    request.SetAllowedUrlsExtra(*urls);
+    if (allowed_urls_extra_) {
+        request.SetAllowedUrlsExtra(allowed_urls_extra_->GetAllowedUrlsExtra());
+    }
 
     if (user_agent_) {
         request.user_agent(*user_agent_);
@@ -247,7 +253,9 @@ void ClientCore::SetTestsuiteConfig(TestsuiteConfig&& config) {
     testsuite_config_ = std::make_shared<const TestsuiteConfig>(std::move(config));
 }
 
-void ClientCore::SetAllowedUrlsExtra(std::vector<std::string>&& urls) { allowed_urls_extra_.Assign(std::move(urls)); }
+void ClientCore::SetAllowedUrlsExtra(std::shared_ptr<const testsuite::HttpAllowedUrlsExtra> urls) {
+    allowed_urls_extra_ = std::move(urls);
+}
 
 void ClientCore::SetConfig(const impl::Config& config) {
     const auto pool_size = ClampToLong(config.connection_pool_size / multis_.size());
@@ -267,7 +275,12 @@ void ClientCore::SetConfig(const impl::Config& config) {
         ->SetPerHostLimits(config.throttle.per_host_connect_limit, config.throttle.per_host_connect_rate);
 }
 
-void ClientCore::ResetUserAgent(std::optional<std::string> user_agent) { user_agent_ = std::move(user_agent); }
+void ClientCore::ResetUserAgent(std::optional<std::string> user_agent) {
+    if (user_agent && !curl::IsValidHeaderPart(*user_agent)) {
+        throw std::invalid_argument("Invalid User-Agent header value: remove CR, LF and NUL");
+    }
+    user_agent_ = std::move(user_agent);
+}
 
 }  // namespace clients::http
 
